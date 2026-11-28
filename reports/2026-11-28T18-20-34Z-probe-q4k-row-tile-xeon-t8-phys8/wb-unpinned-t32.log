@@ -1,0 +1,29 @@
+q4k-widebatch threads=32 reps=7 avx2=yes shapes=11008x2048,2048x11008 counts=32,64
+q4k-widebatch shape=11008x2048 stride_bytes=1152 packed_mib=12.09 auto_tuning=[chain_group=8,max_scratch_cols=16384] streaming_tuning=[chain_group=8,max_scratch_cols=512] tile_tuning=[matmul_route_batch_width_q4k=8] rowtile-w16_tuning=[q4k_row_tile_batch_width=16,staged_floats=67584,budget_floats=1048576] rowtile-w32_tuning=[q4k_row_tile_batch_width=32,staged_floats=67584,budget_floats=1048576] rowtile-w64_tuning=[q4k_row_tile_batch_width=64,staged_floats=133120,budget_floats=1048576]
+q4k-widebatch shape=11008x2048 arm=auto count=32 threads=32 rounds=7 med_ms=11.115 min_ms=10.067 max_ms=14.919 stddev_ms=1.6543 band_pct=43.65 ns_per_mac=0.0154 gflops=129.806 weight_gbs=1.141
+q4k-widebatch shape=11008x2048 arm=streaming count=32 threads=32 rounds=7 med_ms=33.723 min_ms=30.640 max_ms=39.330 stddev_ms=3.1598 band_pct=25.77 ns_per_mac=0.0467 gflops=42.785 weight_gbs=0.376
+q4k-widebatch shape=11008x2048 arm=tile count=32 threads=32 rounds=7 med_ms=8.762 min_ms=8.202 max_ms=10.106 stddev_ms=0.7872 band_pct=21.73 ns_per_mac=0.0121 gflops=164.678 weight_gbs=1.447
+q4k-widebatch shape=11008x2048 arm=rowtile-w16 count=32 threads=32 rounds=7 med_ms=30.988 min_ms=28.552 max_ms=34.014 stddev_ms=1.9546 band_pct=17.63 ns_per_mac=0.0430 gflops=46.561 weight_gbs=0.409
+q4k-widebatch shape=11008x2048 arm=rowtile-w32 count=32 threads=32 rounds=7 med_ms=29.544 min_ms=29.113 max_ms=34.866 stddev_ms=2.4655 band_pct=19.47 ns_per_mac=0.0410 gflops=48.836 weight_gbs=0.429
+q4k-widebatch shape=11008x2048 count=32 eligible_arms=5/6 skipped_below_stated_width=1 arms_bit_parity=bit_identical
+q4k-widebatch shape=11008x2048 arm=auto count=64 threads=32 rounds=7 med_ms=18.636 min_ms=16.772 max_ms=19.884 stddev_ms=1.0019 band_pct=16.70 ns_per_mac=0.0129 gflops=154.846 weight_gbs=0.680
+q4k-widebatch shape=11008x2048 arm=streaming count=64 threads=32 rounds=7 med_ms=66.909 min_ms=60.869 max_ms=70.729 stddev_ms=3.1570 band_pct=14.74 ns_per_mac=0.0464 gflops=43.128 weight_gbs=0.190
+q4k-widebatch shape=11008x2048 arm=tile count=64 threads=32 rounds=7 med_ms=12.376 min_ms=11.842 max_ms=12.952 stddev_ms=0.4382 band_pct=8.97 ns_per_mac=0.0086 gflops=233.173 weight_gbs=1.025
+q4k-widebatch shape=11008x2048 arm=rowtile-w16 count=64 threads=32 rounds=7 med_ms=65.851 min_ms=62.459 max_ms=73.589 stddev_ms=3.9077 band_pct=16.90 ns_per_mac=0.0456 gflops=43.821 weight_gbs=0.193
+q4k-widebatch shape=11008x2048 arm=rowtile-w32 count=64 threads=32 rounds=7 med_ms=62.270 min_ms=60.969 max_ms=64.956 stddev_ms=1.5088 band_pct=6.40 ns_per_mac=0.0432 gflops=46.341 weight_gbs=0.204
+q4k-widebatch shape=11008x2048 arm=rowtile-w64 count=64 threads=32 rounds=7 med_ms=64.022 min_ms=61.889 max_ms=66.297 stddev_ms=1.8050 band_pct=6.88 ns_per_mac=0.0444 gflops=45.073 weight_gbs=0.198
+q4k-widebatch shape=11008x2048 count=64 arms_bit_parity=bit_identical
+q4k-widebatch shape=2048x11008 stride_bytes=6192 packed_mib=12.09 auto_tuning=[chain_group=8,max_scratch_cols=16384] streaming_tuning=[chain_group=8,max_scratch_cols=512] tile_tuning=[matmul_route_batch_width_q4k=8] rowtile-w16_tuning=[q4k_row_tile_batch_width=16,staged_floats=363264,budget_floats=1048576] rowtile-w32_tuning=[q4k_row_tile_batch_width=32,staged_floats=363264,budget_floats=1048576] rowtile-w64_tuning=[q4k_row_tile_batch_width=64,staged_floats=715520,budget_floats=1048576]
+q4k-widebatch shape=2048x11008 arm=auto count=32 threads=32 rounds=7 med_ms=12.192 min_ms=11.190 max_ms=15.139 stddev_ms=1.3744 band_pct=32.39 ns_per_mac=0.0169 gflops=118.346 weight_gbs=1.040
+q4k-widebatch shape=2048x11008 arm=streaming count=32 threads=32 rounds=7 med_ms=27.904 min_ms=23.727 max_ms=29.155 stddev_ms=2.2520 band_pct=19.46 ns_per_mac=0.0387 gflops=51.708 weight_gbs=0.454
+q4k-widebatch shape=2048x11008 arm=tile count=32 threads=32 rounds=7 med_ms=9.956 min_ms=8.742 max_ms=11.723 stddev_ms=1.0759 band_pct=29.95 ns_per_mac=0.0138 gflops=144.923 weight_gbs=1.274
+q4k-widebatch shape=2048x11008 arm=rowtile-w16 count=32 threads=32 rounds=7 med_ms=23.669 min_ms=22.981 max_ms=28.504 stddev_ms=2.1595 band_pct=23.33 ns_per_mac=0.0328 gflops=60.958 weight_gbs=0.536
+q4k-widebatch shape=2048x11008 arm=rowtile-w32 count=32 threads=32 rounds=7 med_ms=27.763 min_ms=22.702 max_ms=33.310 stddev_ms=3.4651 band_pct=38.21 ns_per_mac=0.0385 gflops=51.970 weight_gbs=0.457
+q4k-widebatch shape=2048x11008 count=32 eligible_arms=5/6 skipped_below_stated_width=1 arms_bit_parity=bit_identical
+q4k-widebatch shape=2048x11008 arm=auto count=64 threads=32 rounds=7 med_ms=20.911 min_ms=17.451 max_ms=23.091 stddev_ms=1.7455 band_pct=26.97 ns_per_mac=0.0145 gflops=138.000 weight_gbs=0.606
+q4k-widebatch shape=2048x11008 arm=streaming count=64 threads=32 rounds=7 med_ms=77.704 min_ms=67.903 max_ms=80.845 stddev_ms=5.0870 band_pct=16.66 ns_per_mac=0.0539 gflops=37.137 weight_gbs=0.163
+q4k-widebatch shape=2048x11008 arm=tile count=64 threads=32 rounds=7 med_ms=16.858 min_ms=15.588 max_ms=18.649 stddev_ms=1.1150 band_pct=18.16 ns_per_mac=0.0117 gflops=171.178 weight_gbs=0.752
+q4k-widebatch shape=2048x11008 arm=rowtile-w16 count=64 threads=32 rounds=7 med_ms=77.322 min_ms=65.405 max_ms=84.084 stddev_ms=7.5324 band_pct=24.16 ns_per_mac=0.0536 gflops=37.320 weight_gbs=0.164
+q4k-widebatch shape=2048x11008 arm=rowtile-w32 count=64 threads=32 rounds=7 med_ms=73.495 min_ms=67.090 max_ms=79.131 stddev_ms=4.3065 band_pct=16.38 ns_per_mac=0.0509 gflops=39.263 weight_gbs=0.173
+q4k-widebatch shape=2048x11008 arm=rowtile-w64 count=64 threads=32 rounds=7 med_ms=67.683 min_ms=65.824 max_ms=82.144 stddev_ms=5.5917 band_pct=24.11 ns_per_mac=0.0469 gflops=42.635 weight_gbs=0.187
+q4k-widebatch shape=2048x11008 count=64 arms_bit_parity=bit_identical
