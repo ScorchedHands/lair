@@ -515,7 +515,25 @@ public sealed unsafe partial class CpuBackend : IBackend
         // executor claims it; the two statements are separate measurement seams over the same rows, not stacked routes.
         bool q4KIntegerDot = Q4KIntegerDotSelected(format, count);
 
+        // The unpromoted row-tile traversal: a stated crossover (never resolved from posture, see CpuKernelTuning) claims an eligible Q4_K batched pass
+        // before either float batched-row route does — staging this call's whole activation block once for the matrix and walking each materialized row's
+        // chunks against every chain of the batch instead of re-walking that row per chain group. It never reaches another format, a fused pair or triple,
+        // or a pass an integer executor already claimed; those keep their traversals exactly as they do today. A stated crossover this call cannot hold — no
+        // vector posture to stage with, ragged quant columns whose scalar-tail split the staged walk would fold into lanes, or a staged row block past the seam's budget — refuses naming what it cannot hold rather than measuring some other traversal: nothing falls back mid-kernel.
+        bool q4KRowTileStated = _tuning.Q4KRowTileBatchWidth > 0 && format == QuantFormat.Q4_K && count >= _tuning.Q4KRowTileBatchWidth;
+
         bool matmulRoute = (q6KMatmulRoute || q4KMatmulRoute) && !q4KIntegerDot; // a claimed integer executor is never also handed to the tile route.
+
+        bool q4KRowTile = q4KRowTileStated && !q4KIntegerDot && !matmulRoute; // separate measurement seams over the same rows, not stacked routes: an already-claimed pass stays on what that claim chose.
+        if (q4KRowTile)
+        {
+            string? rowTileRefusal = Q4KRowTileRefusal(format, cols, count);
+
+            if (rowTileRefusal is not null)
+            {
+                throw new ArgumentException(rowTileRefusal, nameof(w)); // the stated width names its own key and the term it exceeded; no other traversal runs for it.
+            }
+        }
 
         // Same shared quantized activation as Gemv: one Q8_K region per batch vector, built once for the whole call — now also staged
         // when the unpromoted integer dot claims the pass, whose chains read exactly these identical operands.
@@ -540,6 +558,14 @@ public sealed unsafe partial class CpuBackend : IBackend
             groupSumsRent = ArrayPool<short>.Shared.Rent(count * q8Blocks * Q4KGroups);
         }
 
+        // The row-tile arm's staged activation block: one rented slab for the whole call, filled once here and read-only for every participant that walks a
+        // row from it — staging is per matrix pass, never inside a weight-row loop. Its size was proven against the seam's budget before anything allocated (see CpuBackend+Q4KRowTile.cs).
+        float[]? rowTileSlabRent = null;
+        if (q4KRowTile)
+        {
+            rowTileSlabRent = ArrayPool<float>.Shared.Rent(count * cols);
+        }
+
         // Same raw-pointer job contract as Gemv: pinned spans stay stable for the duration of the call and every
         // claimed block finishes before WorkerPool.Run returns. Rows are independent, so row partitioning stays
         // bit-identical; each batch vector is computed by its own accumulator chain exactly like a single GEMV.
@@ -549,6 +575,7 @@ public sealed unsafe partial class CpuBackend : IBackend
         fixed (byte* qa = qaRent)
         fixed (float* da = daRent)
         fixed (short* groupSums = groupSumsRent)
+        fixed (float* slab = rowTileSlabRent)
         {
             if (stageQuantizedActivation)
             {
@@ -558,6 +585,11 @@ public sealed unsafe partial class CpuBackend : IBackend
             if (q4KIntegerDot)
             {
                 StageQ4KIntegerGroupSums(qa, q8Blocks, count, groupSums); // each chain's exact activation group sums, staged once here instead of re-summed per row and worker.
+            }
+
+            if (q4KRowTile)
+            {
+                StageQ4KRowTileActivations(pIn, slab, count, cols); // this call's whole activation block, staged once for the matrix ahead of every weight walk: each chain reads its own vector's values at the same positions it would have read from pIn.
             }
 
             Q8KKernelOptions opts = new(_integerDot, _grid, _prefetchWeights); // same resolved posture for every row and batch vector of the call
@@ -593,6 +625,10 @@ public sealed unsafe partial class CpuBackend : IBackend
                     {
                         RowBatchDotQ4KInteger(pBytes + (long)row * stride, qa, da, groupSums, q8Blocks, count, rows, tuning.ChainGroup, pOut + row); // the unpromoted integer executor over this call's staged activations and shared group sums.
                     }
+                    else if (q4KRowTile)
+                    {
+                        RowBatchDotQ4KRowTile(pBytes + (long)row * stride, slab, cols, count, rows, pOut + row); // the unpromoted row-tile walk over this call's staged activation block: one materialized row, every chain fed from it.
+                    }
                     else
                     {
                         RowBatchDot(pBytes + (long)row * stride, pIn, count, rows, cols, format, _useAvx2, tuning.ChainGroup, tuning.MaxScratchCols, pOut + row);
@@ -602,7 +638,7 @@ public sealed unsafe partial class CpuBackend : IBackend
             else
             {
                 WorkerPool pool = GetOrCreatePool();
-                RunThreadedDispatch(pool, (rows + tuning.RowBlock - 1) / tuning.RowBlock, workers, staticRowPartition, new BatchRowJob(pBytes, pIn, qa, da, groupSums, usesQ8K ? 1 : 0, q8Blocks, pOut, stride, rows, cols, count, format, _useAvx2, opts, tuning, q4KIntegerDot ? 1 : 0));
+                RunThreadedDispatch(pool, (rows + tuning.RowBlock - 1) / tuning.RowBlock, workers, staticRowPartition, new BatchRowJob(pBytes, pIn, slab, qa, da, groupSums, usesQ8K ? 1 : 0, q8Blocks, pOut, stride, rows, cols, count, format, _useAvx2, opts, tuning, q4KIntegerDot ? 1 : 0));
             }
         }
 
@@ -619,6 +655,11 @@ public sealed unsafe partial class CpuBackend : IBackend
         if (groupSumsRent is not null)
         {
             ArrayPool<short>.Shared.Return(groupSumsRent); // the table is this call's only extra buffer: rows and workers share it, never copy it.
+        }
+
+        if (rowTileSlabRent is not null)
+        {
+            ArrayPool<float>.Shared.Return(rowTileSlabRent); // staged once for this matrix pass and read-only across participants; every row block reuses the same slab.
         }
     }
 
@@ -1439,6 +1480,7 @@ public sealed unsafe partial class CpuBackend : IBackend
     {
         private readonly byte* _bytes;
         private readonly float* _inputs;
+        private readonly float* _rowSlab; // this call's staged activation block for the row-tile arm (null when no participant walks from it)
         private readonly byte* _qa;
         private readonly float* _da;
         private readonly short* _groupSums; // this call's shared per-chain activation group sums for the integer-domain Q4_K executor (null when no route uses them)
@@ -1457,10 +1499,11 @@ public sealed unsafe partial class CpuBackend : IBackend
         private readonly int _maxScratchCols;
         private readonly int _q4kInteger; // 1 when this call's rows run through the unpromoted integer-domain Q4_K executor over _qa/_da instead of any float batched-row kernel
 
-        public BatchRowJob(byte* bytes, float* inputs, byte* qa, float* da, short* groupSums, int q8k, int blocks, float* outPtr, int stride, int rows, int cols, int count, QuantFormat format, bool avx2, Q8KKernelOptions opts, CpuKernelTuning tuning, int q4kInteger)
+        public BatchRowJob(byte* bytes, float* inputs, float* rowSlab, byte* qa, float* da, short* groupSums, int q8k, int blocks, float* outPtr, int stride, int rows, int cols, int count, QuantFormat format, bool avx2, Q8KKernelOptions opts, CpuKernelTuning tuning, int q4kInteger)
         {
             _bytes = bytes;
             _inputs = inputs;
+            _rowSlab = rowSlab; // staged once in the dispatch scope for the whole call: every claimed block reads the same values from it.
             _qa = qa;
             _da = da;
             _groupSums = groupSums; // built once for the whole call, so every worker's chains read identical table values.
@@ -1498,6 +1541,10 @@ public sealed unsafe partial class CpuBackend : IBackend
                 else if (_q4kInteger != 0)
                 {
                     RowBatchDotQ4KInteger(rowBytes, _qa, _da, _groupSums, _blocks, _count, _rows, _chainGroup, _out + row); // the same staged operands and group sums every block's chains read: partition never moves a value.
+                }
+                else if (_rowSlab != null)
+                {
+                    RowBatchDotQ4KRowTile(rowBytes, _rowSlab, _cols, _count, _rows, _out + row); // the same staged activation block every claimed block walks from: partition never moves a value.
                 }
                 else
                 {

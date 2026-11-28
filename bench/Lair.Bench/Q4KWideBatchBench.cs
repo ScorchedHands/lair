@@ -18,7 +18,7 @@ namespace Lair.Bench;
 /// line publishes true median/min/max wall ms plus a per-arm dispersion pair (sample stddev_ms and the max-min band as a
 /// fraction of that median) across its own rotated rounds, ns/MAC and effective weight GB/s so amortization collapse across
 /// counts is visible as a per-count efficiency curve at fixed thread posture, and so a schedule change can be read against
-/// the run-to-run jitter it claims to remove. An optional dispatch-schedule arm states the unpromoted static contiguous row
+/// the run-to-run jitter it claims to remove. An optional row-tile arm states the unpromoted Q4_K traversal crossover: this call's whole activation block staged once for the matrix, each weight row materialized one time with its own dequant kernel, and every accumulator chain fed from that hot staged row in a single walk instead of one re-walk per chain group — joined to the float bit-parity guard because staging copies operands and grouping only chooses which chains share a walk. An optional dispatch-schedule arm states the unpromoted static contiguous row
 /// partition crossover: identical kernels over the same fixture with each participant walking one contiguous range of canonical
     /// rows instead of claiming scheduling blocks dynamically, joined to the float bit-parity guard because only who walks a row
     /// changes. An optional budget-gated repacked Q4_K residency arm prepares an AVX2-only backend's own resident copy under a stated cap and reads it back through the explicit seam; its divergence is classified as activation-quantization loss like integer arms, ineligible counts are skipped rather than refused mid-measurement, and over-cap preparations print refusal lines instead of timing anything. No production route or config posture changes.
@@ -44,6 +44,7 @@ internal static class Q4KWideBatchBench
         List<(int Rows, int Cols)> shapes = [(11_008, 2_048), (2_048, 11_008)]; // gate/up and down widths of Qwen2.5-3B hidden=2048, intermediate=11008
         List<int> residencyWidths = []; // each stated crossover adds a budget-gated resident-copy arm: an AVX2-only backend prepared under its own cap, reading that copy back through the explicit seam at or above this count.
         long repackedCapMegabytes = 0; // 0 means exact-fit rounded up per shape; a stated value either admits every residency arm or prints their refusal lines and leaves them out of timing.
+        List<int> rowTileWidths = []; // each stated crossover adds a float-classified row-tile arm: the same fixture walked through staging the whole activation block once for this matrix plus one materialized weight row feeding every chain, instead of re-walking that row per chain group.
 
         for (int i = 1; i < args.Length; i++)
         {
@@ -124,6 +125,33 @@ internal static class Q4KWideBatchBench
                     }
 
                     staticPartitionWidths = [.. parsedWidths.Distinct().OrderBy(w => w)]; // each stated crossover adds its own schedule arm beside the auto arm, sharing this run's settle and rotation schedule.
+                    break;
+                case "--row-tile":
+                    if (i + 1 >= args.Length)
+                    {
+                        Console.WriteLine("q4k-widebatch: option '--row-tile' needs a value");
+                        return 1;
+                    }
+
+                    List<int> parsedRowTileWidths = [];
+                    foreach (string part in args[++i].Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                    {
+                        if (!int.TryParse(part, out int width) || width < 1 || width > Lair.Backends.Cpu.CpuKernelTuning.MatmulRouteBatchWidthMax)
+                        {
+                            Console.WriteLine($"q4k-widebatch: invalid row-tile width '{part}' (expected 1..{Lair.Backends.Cpu.CpuKernelTuning.MatmulRouteBatchWidthMax})");
+                            return 1;
+                        }
+
+                        parsedRowTileWidths.Add(width);
+                    }
+
+                    if (parsedRowTileWidths.Count == 0)
+                    {
+                        Console.WriteLine("q4k-widebatch: --row-tile listed no widths");
+                        return 1;
+                    }
+
+                    rowTileWidths = [.. parsedRowTileWidths.Distinct().OrderBy(w => w)]; // each stated crossover adds its own float-classified arm beside auto/streaming/tile, sharing this run's settle and rotation schedule.
                     break;
                 case "--shapes":
                     if (i + 1 >= args.Length)
@@ -276,6 +304,31 @@ internal static class Q4KWideBatchBench
                 staticArms.Add(($"static-w{width}", new Lair.Backends.Cpu.CpuBackend(threads: threads, tuning: new Lair.Backends.Cpu.CpuKernelTuningOverrides { StaticRowPartitionBatchWidth = width })));
             }
 
+            // The unpromoted Q4_K row-tile arms: the same fixture walked by staging this call's whole activation block once for the matrix and feeding every chain from one materialized weight row, instead of re-walking that hot row per chain group. These are float-classified arms, so this run's bit-parity guard asserts they write exactly what the auto arm writes. An arm whose stated crossover this shape cannot hold (ragged quant columns, no vector posture to stage with, or a staged row block past the seam's budget) prints that refusal line here and stays out of timing — the seam refuses rather than measuring another traversal, so an attribution run never has to guess which route produced a number.
+            List<(string Name, Lair.Backends.Cpu.CpuBackend Backend)> rowTileArms = [];
+            string rowTileArmFacts = "";
+            List<string> rowTileRefusalNotes = [];
+
+            foreach (int width in rowTileWidths)
+            {
+                string name = $"rowtile-w{width}";
+                Lair.Backends.Cpu.CpuBackend backend = new(threads: threads, tuning: new Lair.Backends.Cpu.CpuKernelTuningOverrides { Q4KRowTileBatchWidth = width });
+
+                int probeCount = Math.Max(width, counts[0]); // the refusal gate only speaks about a batch at or above its stated crossover; below it this seam says nothing.
+                string? refusal = backend.Q4KRowTileRefusal(Lair.Contracts.QuantFormat.Q4_K, cols, probeCount);
+
+                if (refusal is not null)
+                {
+                    backend.Dispose(); // an arm that cannot hold its staged row block has no traversal to time; the refusal line records the gate's own message instead.
+
+                    rowTileRefusalNotes.Add($" shape={rows}x{cols} arm={name}_refusal=[staged_floats={(long)(probeCount + 1) * cols},budget_floats={Lair.Backends.Cpu.CpuKernelTuning.RowTileScratchFloatsMax},message={refusal}]");
+                    continue;
+                }
+
+                rowTileArms.Add((name, backend));
+                rowTileArmFacts += $" {name}_tuning=[q4k_row_tile_batch_width={backend.ResolvedTuning.Q4KRowTileBatchWidth},staged_floats={(long)(probeCount + 1) * cols},budget_floats={Lair.Backends.Cpu.CpuKernelTuning.RowTileScratchFloatsMax}]";
+            }
+
             // The budget-gated repacked Q4_K residency arms: each stated crossover opens an AVX2-only backend that prepared its own resident copy under the run's cap and reads it back through the explicit seam. An over-cap preparation prints a refusal line instead of timing anything — no narrower fallback, no silent narrowing, just what the gate said.
             List<(string Name, Lair.Backends.Cpu.CpuBackend Backend)> residencyArms = [];
             Dictionary<string, Lair.Backends.Cpu.Q4KRepackedMatrix> repackedCopies = new(StringComparer.Ordinal);
@@ -331,6 +384,13 @@ internal static class Q4KWideBatchBench
                 staticArmFacts += $" {name}_tuning=[static_row_partition_batch_width={backend.ResolvedTuning.StaticRowPartitionBatchWidth},row_block={backend.ResolvedTuning.RowBlock},parallel_row_threshold={backend.ResolvedTuning.ParallelRowThreshold},workers={backend.EffectiveWorkerCount}]";
             }
 
+            List<int> rowTileArmIndices = []; // these arms are float-classified like auto/streaming/tile: the bit-parity guard below asserts they write identical bytes, and counts below an arm's stated crossover keep that arm on the resolved traversal (skipped per count rather than measured twice).
+            foreach ((string name, Lair.Backends.Cpu.CpuBackend backend) in rowTileArms)
+            {
+                rowTileArmIndices.Add(arms.Count);
+                arms.Add((name, backend)); // a row-tile arm joins the same settle and rotation schedule as every other measured arm here.
+            }
+
             List<int> residencyArmIndices = []; // these arms are classified like integer arms: activation staging quantizes FP32 inputs, so divergence from the float routes is published rather than asserted identical.
             foreach ((string name, Lair.Backends.Cpu.CpuBackend backend) in residencyArms)
             {
@@ -341,7 +401,12 @@ internal static class Q4KWideBatchBench
                 arms.Add((name, backend)); // a resident-copy arm joins the same settle and rotation schedule as every other measured arm here.
             }
 
-            Console.WriteLine($"q4k-widebatch shape={rows}x{cols} stride_bytes={strideBytes} packed_mib={(weights.Length / (1024.0 * 1024.0)):F2} auto_tuning=[chain_group={autoRoute.ResolvedTuning.ChainGroup},max_scratch_cols={autoRoute.ResolvedTuning.MaxScratchCols}] streaming_tuning=[chain_group={streamingRoute.ResolvedTuning.ChainGroup},max_scratch_cols={streamingRoute.ResolvedTuning.MaxScratchCols}] tile_tuning=[matmul_route_batch_width_q4k={tileRoute.ResolvedTuning.MatmulRouteBatchWidthQ4K}]{staticArmFacts}{repackedArmFacts}");
+            Console.WriteLine($"q4k-widebatch shape={rows}x{cols} stride_bytes={strideBytes} packed_mib={(weights.Length / (1024.0 * 1024.0)):F2} auto_tuning=[chain_group={autoRoute.ResolvedTuning.ChainGroup},max_scratch_cols={autoRoute.ResolvedTuning.MaxScratchCols}] streaming_tuning=[chain_group={streamingRoute.ResolvedTuning.ChainGroup},max_scratch_cols={streamingRoute.ResolvedTuning.MaxScratchCols}] tile_tuning=[matmul_route_batch_width_q4k={tileRoute.ResolvedTuning.MatmulRouteBatchWidthQ4K}]{staticArmFacts}{rowTileArmFacts}{repackedArmFacts}");
+
+            foreach (string note in rowTileRefusalNotes)
+            {
+                Console.WriteLine($"q4k-widebatch{note}"); // a stated crossover whose staged row block this shape or posture cannot hold ends this arm here — no timing line follows for it, and nothing else is measured in its place.
+            }
 
             foreach (string note in repackedRefusalNotes)
             {
@@ -358,6 +423,11 @@ internal static class Q4KWideBatchBench
                     if (residencyArmIndices.Contains(armIndex) && count < arms[armIndex].Backend.ResolvedTuning.Q4KRepackedResidencyBatchWidth)
                     {
                         continue; // below its stated crossover this seam refuses by contract; the run records that as a skip, not an error.
+                    }
+
+                    if (rowTileArmIndices.Contains(armIndex) && count < arms[armIndex].Backend.ResolvedTuning.Q4KRowTileBatchWidth)
+                    {
+                        continue; // below its stated crossover this seam says nothing about the pass: timing it would re-measure the auto traversal under another arm name instead of attributing a route.
                     }
 
                     activeArms.Add(armIndex);
@@ -614,6 +684,6 @@ internal static class Q4KWideBatchBench
 
     private static void Usage()
     {
-        Console.WriteLine("q4k-widebatch [--threads N=1] [--reps R=3] [--shapes rowsxcols,...=11008x2048,2048x11008] [--counts 1,8,16,32,64] [--diag-scratch-g1] [--integer-dot] [--integer-chain-group 2,4,8] [--static-partition 8,16] [--repacked-residency 8,16] [--repacked-cap-mb auto|N] (kernel-level attribution for the Q4_K batched dense dot: auto scratch route vs forced streaming fallback vs the unpromoted tile-executor arm (Q4_K crossover stated at 8; counts below it keep the batched-row walk), a chain-group-1 diagnostic, optionally the unpromoted integer-domain AVX2 Q4_K dot pinned at width 8 on an AVX2-only posture — each listed --integer-chain-group value adds another integer arm beside it at that stated shared-input grouping — optionally one arm per listed --static-partition crossover (the unpromoted dispatch schedule: identical kernels with contiguous per-participant canonical row ranges instead of dynamic block claiming; these arms join the float bit-parity guard because only who walks a row changes), and optionally one budget-gated repacked Q4_K residency arm per listed --repacked-residency width. Each resident-copy arm prepares its own AVX2-only backend copy under --repacked-cap-mb (default auto: exact fit rounded up per shape) or prints that arm's refusal line instead of timing it; counts below an arm's stated crossover are skipped with eligible_arms/skipped_below_stated_width tokens, and residency divergence from the float routes is classified as activation-quantization loss like integer arms. Resident-copy facts publish q4k_repacked_residency_batch_width/cap_mb/repacked_bytes/resident_backend_bytes; divergence from the float arms is classified for quantized arms only, while every arm publishes true med/min/max ms plus stddev_ms and band_pct dispersion across its own rotated rounds, ns/MAC, GFLOP/s and effective weight GB/s; arms share settle passes and rotated timing rounds like the committed Xeon runners; bench-only measurement seam - no posture or config change)");
+        Console.WriteLine("q4k-widebatch [--threads N=1] [--reps R=3] [--shapes rowsxcols,...=11008x2048,2048x11008] [--counts 1,8,16,32,64] [--diag-scratch-g1] [--integer-dot] [--integer-chain-group 2,4,8] [--static-partition 8,16] [--row-tile 32,64] [--repacked-residency 8,16] [--repacked-cap-mb auto|N] (kernel-level attribution for the Q4_K batched dense dot: auto scratch route vs forced streaming fallback vs the unpromoted tile-executor arm (Q4_K crossover stated at 8; counts below it keep the batched-row walk), a chain-group-1 diagnostic, optionally the unpromoted integer-domain AVX2 Q4_K dot pinned at width 8 on an AVX2-only posture — each listed --integer-chain-group value adds another integer arm beside it at that stated shared-input grouping — optionally one arm per listed --static-partition crossover (the unpromoted dispatch schedule: identical kernels with contiguous per-participant canonical row ranges instead of dynamic block claiming; these arms join the float bit-parity guard because only who walks a row changes), optionally one float-classified row-tile arm per listed --row-tile crossover (the unpromoted traversal that stages this call's whole activation block once for the matrix and feeds every accumulator chain from one materialized weight row instead of re-walking that hot row per chain group; these arms join the bit-parity guard too, counts below an arm's stated width are skipped with the same eligibility tokens rather than duplicating the auto number, and a shape whose staged row block passes the seam's budget prints that refusal line instead of timing another traversal), and optionally one budget-gated repacked Q4_K residency arm per listed --repacked-residency width. Each resident-copy arm prepares its own AVX2-only backend copy under --repacked-cap-mb (default auto: exact fit rounded up per shape) or prints that arm's refusal line instead of timing it; counts below an arm's stated crossover are skipped with eligible_arms/skipped_below_stated_width tokens, and residency divergence from the float routes is classified as activation-quantization loss like integer arms. Resident-copy facts publish q4k_repacked_residency_batch_width/cap_mb/repacked_bytes/resident_backend_bytes; divergence from the float arms is classified for quantized arms only, while every arm publishes true med/min/max ms plus stddev_ms and band_pct dispersion across its own rotated rounds, ns/MAC, GFLOP/s and effective weight GB/s; arms share settle passes and rotated timing rounds like the committed Xeon runners; bench-only measurement seam - no posture or config change)");
     }
 }

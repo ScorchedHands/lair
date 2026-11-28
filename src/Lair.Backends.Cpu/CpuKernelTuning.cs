@@ -37,6 +37,12 @@ public sealed record CpuKernelTuningOverrides
     /// <summary>The batch count at or above which a repacked resident Q4_K read is allowed to run (<see cref="MatmulRouteBatchWidthMin"/>..<see cref="MatmulRouteBatchWidthMax"/>) or null to resolve. No resolved posture states it, and no engine open prepares the residency this crossover reads: it gates an explicit internal seam only (see <c>CpuBackend+Q4KRepackedResidency.cs</c>), where a call naming its prepared copy refuses when this width is unstated or below its batch count.</summary>
     public int? Q4KRepackedResidencyBatchWidth { get; init; }
 
+    /// <summary>The batch count at or above which an eligible single-matrix Q4_K dense pass takes the row-tile traversal — every activation vector of the call staged once for this matrix into one slab, then each weight super-block's group windows unpacked a single time and fed to all of that batch's accumulator chains (<see cref="MatmulRouteBatchWidthMin"/>..<see cref="MatmulRouteBatchWidthMax"/>) or null to resolve. No resolved posture states it: the traversal is a measurement seam whose eligibility budget (the staged activation slab plus one materialized weight row) refuses explicitly when this posture cannot hold that row block, rather than falling back mid-kernel.</summary>
+    public int? Q4KRowTileBatchWidth { get; init; }
+
+    /// <summary>The widest staged row block the row-tile traversal can hold: one float per (activation vector, column) for every chain of a call plus one materialized weight row read by every subblock pass. A batch and width whose slab exceeds it refuse the seam rather than measure another traversal.</summary>
+    public const int RowTileScratchFloatsMax = 1_048_576; // four MiB of staged floats: covers a full-batch (64) row block at either Qwen2.5-3B feed-forward width plus its materialized weight row, and refuses wider staging outright
+
     /// <summary>A stated static-partition width below one batch vector would claim the single-vector decode path too, which this seam deliberately leaves alone. 0 keeps every dispatch on today's dynamic claim loop.</summary>
     public const int StaticRowPartitionMin = 0;
 
@@ -102,6 +108,13 @@ public sealed record CpuKernelTuning
     /// <summary>The batch ceiling every dense kernel's scratch is sized for: a hybrid width above it could never dispatch.</summary>
     public const int MatmulRouteBatchWidthMax = 64;
 
+    // The row-tile seam's staged-row-block budget, in floats: one float per (activation vector, column) of the call plus one
+    // materialized weight row that every subblock pass reads. Four MiB covers a full-batch (64-vector) row block at either
+    // Qwen2.5-3B feed-forward width — 133K floats for gate/up's 2048 columns, 716K for down's 11008 — and refuses anything wider
+    // outright rather than staging a slab that stops being this call's hot working set. Unlike MaxScratchColsMax, which bounds one
+    // dequantized weight row, this budget is composite: the staged thing here is an activation block every pass re-reads.
+    public const int RowTileScratchFloatsMax = 1_048_576;
+
     /// <summary>0 keeps every shared-operand dot individual: the batched chain route stays off.</summary>
     public const int SharedInputDotChainGroupMin = 0;
 
@@ -150,6 +163,9 @@ public sealed record CpuKernelTuning
     /// <summary>The batch count at or above which an explicit repacked resident Q4_K read may run (0 unless stated): no posture promotes it, because nothing in this build's engine opens a resident copy — the crossover exists so a measurement seam that does state one can also state when its reads engage, and an unstated width refuses the seam rather than letting prepared bytes change what any pass runs.</summary>
     public required int Q4KRepackedResidencyBatchWidth { get; init; }
 
+    /// <summary>The batch count at or above which an eligible single-matrix Q4_K dense pass takes the row-tile traversal (0 unless stated): no posture promotes it, because this build has measured neither route as a target-host win for that format's feed-forward pass — the crossover exists so a bench seam can put both traversals on one fixture and one rotation schedule. Whatever width a call states, each chain keeps its own eight-lane accumulator walking that row's groups and chunks in ascending order with the same fused dequant arithmetic, the same scalar-tail cleanup, and the same lane reduction as every other float Q4_K route here: staging copies operands and grouping chooses which chains share one unpack pass, so neither can move a value. An eligibility budget this seam states (a staged row block of <see cref="RowTileScratchFloatsMax"/> floats or less, block-aligned columns) refuses the call naming what it cannot hold instead of running another traversal.</summary>
+    public required int Q4KRowTileBatchWidth { get; init; }
+
     /// <summary>
     /// Resolves one backend's tuning from its effective worker count and vector posture, applying explicit overrides field by field.
     /// Auto defaults:
@@ -171,6 +187,7 @@ public sealed record CpuKernelTuning
     /// - Shared-input dot chain group = <see cref="ChainGroupMax"/> with a vector posture and 0 without one: how many consecutive inputs of a shared-operand dot batch keep their own accumulator chain beside one load of the common operand's chunk; 0 keeps every such dot individual, where no batched chain kernel runs.
     /// - Static row partition batch width = 0 at every posture, vector or not: threaded dense dispatches keep today's dynamic block claiming until an internal seam states a crossover for measurement. A stated width only decides which participant walks each independent contiguous range of canonical rows, so outputs stay byte-identical whatever it resolves to.
     /// - Repacked resident Q4_K read width = 0 at every posture, vector or not: no posture prepares a resident copy and no dense forward asks for one, so the crossover gates an explicit internal seam only (see CpuBackend+Q4KRepackedResidency.cs). A stated value never reaches any float route.
+    /// - Q4_K row-tile batch width = 0 at every posture, vector or not: this build has measured neither traversal as a target-host win for that format's feed-forward pass, so staging the whole activation block once per matrix and unpacking each weight super-block one time for every chain of the call is something an internal seam states explicitly (for measurement) rather than something a posture decides. A stated width only chooses which float Q4_K traversal walks the row — same chains, same chunk order, same fused dequant arithmetic at any value it resolves to.
     /// An override outside its accepted range fails the open naming the qualified key, its value, and the accepted span — never clamped silently.
     /// </summary>
     internal static CpuKernelTuning Resolve(int effectiveWorkerCount, bool vectorPosture, CpuKernelTuningOverrides overrides)
@@ -272,7 +289,13 @@ public sealed record CpuKernelTuning
             ? Validate(pinnedRepinnedWidth, "engine.cpu.tuning.q4k_repacked_residency_batch_width", MatmulRouteBatchWidthMin, MatmulRouteBatchWidthMax, "a residency-read width above the batch ceiling never dispatches")
             : AutoQ4KRepackedResidencyBatchWidth;
 
-        return new CpuKernelTuning { RowBlock = rowBlock, ParallelRowThreshold = parallelThreshold, ChainGroup = chainGroup, PairChainGroup = pairChainGroup, TripleChainGroup = tripleChainGroup, MaxScratchCols = maxScratchCols, MatmulRouteBatchWidth = matmulRouteBatchWidth, MatmulRouteBatchWidthQ4K = matmulRouteBatchWidthQ4K, PairMatmulRouteBatchWidth = pairMatmulRouteBatchWidth, Q4KIntegerDotBatchWidth = q4kIntegerDotBatchWidth, SharedInputDotChainGroup = sharedInputDotChainGroup, StaticRowPartitionBatchWidth = staticRowPartitionBatchWidth, Q4KRepackedResidencyBatchWidth = q4kRepackedResidencyBatchWidth };
+        // The Q4_K row-tile traversal's own crossover, stated rather than resolved: today every scratch-eligible Q4_K pass materializes one weight row and re-walks that hot staged row once per chain group, while the tile route unpacks a whole column block before any activation vector reads it. Neither has separated from the other on the target host for this format's feed-forward pass — which is exactly what an internal seam states a width to measure. Whatever value lands here only chooses which float Q4_K traversal walks one matrix: every chain keeps its own eight-lane accumulator over that row's ascending groups and chunks with the same fused dequant arithmetic, scalar-tail cleanup, and lane reduction, so batched equals solo equals threaded at any posture this resolves to. A stated width also states nothing about staging it can no longer hold — see CpuBackend+Q4KRowTile.cs for the eligibility budget that refuses instead of substituting another traversal.
+        const int AutoQ4KRowTileBatchWidth = 0; // no posture promotes it: Q4_K dense passes keep their measured traversals until a seam puts both on one fixture and separates them at counts >=32.
+        int q4kRowTileBatchWidth = overrides.Q4KRowTileBatchWidth is { } pinnedRowTileWidth
+            ? Validate(pinnedRowTileWidth, "engine.cpu.tuning.q4k_row_tile_batch_width", MatmulRouteBatchWidthMin, MatmulRouteBatchWidthMax, "a row-tile width above the batch ceiling never dispatches")
+            : AutoQ4KRowTileBatchWidth;
+
+        return new CpuKernelTuning { RowBlock = rowBlock, ParallelRowThreshold = parallelThreshold, ChainGroup = chainGroup, PairChainGroup = pairChainGroup, TripleChainGroup = tripleChainGroup, MaxScratchCols = maxScratchCols, MatmulRouteBatchWidth = matmulRouteBatchWidth, MatmulRouteBatchWidthQ4K = matmulRouteBatchWidthQ4K, PairMatmulRouteBatchWidth = pairMatmulRouteBatchWidth, Q4KIntegerDotBatchWidth = q4kIntegerDotBatchWidth, SharedInputDotChainGroup = sharedInputDotChainGroup, StaticRowPartitionBatchWidth = staticRowPartitionBatchWidth, Q4KRepackedResidencyBatchWidth = q4kRepackedResidencyBatchWidth, Q4KRowTileBatchWidth = q4kRowTileBatchWidth };
     }
 
     private static int Validate(int value, string key, int min, int max, string rationale) =>
