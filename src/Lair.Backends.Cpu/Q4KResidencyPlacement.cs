@@ -236,6 +236,36 @@ internal static unsafe class Q4KResidencyPlacementInterop
             : new Q4KPlacementAttempt(false, $"set_mempolicy(MPOL_DEFAULT) failed: errno={Marshal.GetLastPInvokeError().ToString(CultureInfo.InvariantCulture)}");
     }
 
+    /// <summary>Read the calling thread's current processor mask before a placement ask binds it. The returned bytes are exactly what RestoreCurrentThreadProcessorMask hands back to sched_setaffinity(2), so worker threads created after preparation inherit the host posture rather than this seam's temporary bind.</summary>
+    public static (byte[] Mask, int ByteLength)? GetCurrentThreadProcessorMask(int maxKnownProcessorId)
+    {
+        if (!Supported)
+        {
+            return null;
+        }
+
+        int bytes = Math.Max(1, (maxKnownProcessorId / 8) + 1); // a cpu_set_t must cover every id this host can name: node cpulists and logical ids above Environment.ProcessorCount both matter here.
+        byte[] mask = new byte[bytes];
+
+        return SchedGetAffinity(0, (nuint)bytes, mask) >= 0 ? (mask, bytes) : null; // unreadable affinity is reported by the caller as a missing restore rather than guessed from an empty mask.
+    }
+
+    /// <summary>Restore a saved calling-thread processor mask after first-touch placement has already faulted the resident block.</summary>
+    public static Q4KPlacementAttempt RestoreCurrentThreadProcessorMask(byte[] mask, int byteLength)
+    {
+        if (!Supported)
+        {
+            return Q4KPlacementAttempt.NotRequested("affinity restoration exists on Linux hosts only");
+        }
+
+        if (SchedSetAffinity(0, checked((nuint)byteLength), mask) != 0)
+        {
+            return new Q4KPlacementAttempt(false, $"sched_setaffinity restore failed: errno={Marshal.GetLastPInvokeError().ToString(CultureInfo.InvariantCulture)}");
+        }
+
+        return new Q4KPlacementAttempt(true, "preparing-thread affinity restored to the host's prior mask after first-touch placement");
+    }
+
     /// <summary>Map an anonymous private range for a placement-proven resident block. A dedicated VMA is what makes per-node attribution honest: a block allocated through libc's heap shares its mapping with unrelated data, and numa_maps counts would then describe that whole region rather than this copy. MAP_FAILED comes back as 0 beside the errno the kernel reported.</summary>
     public static (nint Base, string Error) MapAnonymousResidency(long bytes)
     {
@@ -479,4 +509,7 @@ internal static unsafe class Q4KResidencyPlacementInterop
     // The residency lane's own affinity ask: the same libc call ThreadAffinity applies for worker pinning, but reporting its errno because a placement fact without its refusal reason is not a fact.
     [DllImport("libc", EntryPoint = "sched_setaffinity", SetLastError = true)]
     private static extern int SchedSetAffinity(int pid, nuint cpusetsize, byte[] cpuSet);
+
+    [DllImport("libc", EntryPoint = "sched_getaffinity", SetLastError = true)]
+    private static extern int SchedGetAffinity(int pid, nuint cpusetsize, byte[] cpuSet);
 }

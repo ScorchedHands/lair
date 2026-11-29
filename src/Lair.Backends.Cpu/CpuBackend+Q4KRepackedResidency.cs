@@ -396,7 +396,25 @@ public sealed unsafe partial class CpuBackend
             }
         }
 
-        // The asks run in the order the kernel needs them: bind this thread to the node's cpulist, ask MPOL_BIND for its pages, fault every page window from that same thread (first-touch placement decides which node each lands on), then unpack — which faults whatever windows remain under the very same policy. Placement moves page locality only; nothing here reaches kernel arithmetic or output bytes.
+        // The asks run in the order the kernel needs them: bind this thread to the node's cpulist, ask MPOL_BIND for its pages, fault every page window from that same thread (first-touch placement decides which node each lands on), then unpack — which faults whatever windows remain under the very same policy. Placement moves page locality only; nothing here reaches kernel arithmetic or output bytes. The saved mask restores this preparing lane after first-touch/repack so later worker threads inherit the host posture rather than the temporary ask, while already-faulted resident pages stay where they landed.
+        byte[]? originalAffinity = null;
+        int originalAffinityBytes = 0;
+
+        if (askedNode is not null && nodeProcessors is not null)
+        {
+            var saved = Q4KResidencyPlacementInterop.GetCurrentThreadProcessorMask(nodeProcessors.Max);
+
+            if (saved.HasValue)
+            {
+                originalAffinity = saved.Value.Mask;
+                originalAffinityBytes = saved.Value.ByteLength;
+            }
+            else
+            {
+                nodeResolution += " | could not read the preparing thread's prior processor mask, so this ask cannot restore it afterwards"; // honest refusal: an unreadable prior mask must not be guessed at from an empty cpu_set_t.
+            }
+        }
+
         Q4KPlacementAttempt affinityAttempt = askedNode is int bindNode && nodeProcessors is not null
             ? Q4KResidencyPlacementInterop.BindCurrentThreadToNode(nodeProcessors, bindNode)
             : Q4KPlacementAttempt.NotRequested(placement.Mode == Q4KResidencyNodeAskMode.HostAuto ? "no node resolved from this host's worker placement" : "no node ask made");
@@ -433,6 +451,13 @@ public sealed unsafe partial class CpuBackend
                         nodeResolution += $" | memory policy reset refused ({cleared.Description})";
                     }
                 }
+            }
+
+            if (originalAffinity is not null && affinityAttempt.Applied)
+            {
+                Q4KPlacementAttempt restored = Q4KResidencyPlacementInterop.RestoreCurrentThreadProcessorMask(originalAffinity, originalAffinityBytes); // first-touch/repack has already happened under the ask; restoring this lane before measurement keeps worker threads from inheriting a temporary preparation bind.
+
+                nodeResolution += restored.Applied ? $" | {restored.Description}" : $" | preparing-thread affinity restore refused ({restored.Description})";
             }
 
             try
