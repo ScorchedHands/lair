@@ -67,3 +67,33 @@ The window-level delta is **derived, not measured**, because both arms run insid
 ## Verdict
 
 Promotion-worthy on this host for the local merge: a bit-identical change to an existing attention path with measured -40% to -69% reductions in that path's cost at every shape on three pinned non-Qwen2 fixtures (one fully unquantized F16, one Q3_K_S, one Q8_0 — none is Q4_K_M), full arm separation everywhere but the single overlap case, and green gates including 154/154 unchanged parity. Two honest limits: this is a single dev host, so no cross-host claim is made here (a lab-Xeon re-run would be needed before quoting these numbers beside Xeon posture claims), and window-level percentages above are derived from measured substage medians rather than measured before-build windows.
+
+## Mermaid charts — representative `full_uncapped` arms only
+
+These charts summarize a subset of the authoritative tables above: SmolLM F16 threads=1 lengths 64/128/256, Gemma Q3_K_S threads=1 lengths 64/256, and Llama-3.2 Q8_0 threads=4 lengths 64/192. The full tables above carry every measured arm, min/max/stddev/sample list, softcap/windowed shape, thread posture, fixture geometry, and separation classification; the raw `.txt` logs are authoritative for sample data.
+
+```mermaid
+xychart-beta
+    title "Engine vectorized attention medians — representative full_uncapped arms"
+    x-axis ["SmolLM 64", "SmolLM 128", "SmolLM 256", "Gemma 64", "Gemma 256", "Llama Q8_0 64", "Llama Q8_0 192"]
+    y-axis "median ms" 0 --> 3
+    bar [0.1257, 0.2440, 0.4963, 0.1953, 0.9888, 0.7636, 2.2102]
+```
+
+```mermaid
+xychart-beta
+    title "Scalar-twin attention medians — representative full_uncapped arms"
+    x-axis ["SmolLM 64", "SmolLM 128", "SmolLM 256", "Gemma 64", "Gemma 256", "Llama Q8_0 64", "Llama Q8_0 192"]
+    y-axis "median ms" 0 --> 3
+    bar [0.4084, 0.6017, 1.1439, 0.5972, 1.8588, 1.7557, 4.6610]
+```
+
+```mermaid
+xychart-beta
+    title "Engine vs scalar delta percent — representative full_uncapped arms"
+    x-axis ["SmolLM 64", "SmolLM 128", "SmolLM 256", "Gemma 64", "Gemma 256", "Llama Q8_0 64", "Llama Q8_0 192"]
+    y-axis "delta percent" -70 --> 0
+    bar [-69.22, -59.45, -56.61, -67.30, -46.80, -56.50, -52.60]
+```
+
+`data.json` and `report.html`, when present in a report directory, are optional machine-readable/Chart.js extras under the current Markdown/Mermaid reporting contract; the committed tables plus Mermaid charts carry the authoritative posture numbers.
