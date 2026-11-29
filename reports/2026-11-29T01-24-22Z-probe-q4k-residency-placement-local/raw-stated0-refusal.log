@@ -1,0 +1,7 @@
+q4k-widebatch threads=1 reps=3 avx2=yes shapes=512x256 counts=8
+q4k-widebatch shape=512x256 stride_bytes=144 packed_mib=0.07 auto_tuning=[chain_group=8,max_scratch_cols=16384] streaming_tuning=[chain_group=8,max_scratch_cols=512] tile_tuning=[matmul_route_batch_width_q4k=8]
+q4k-widebatch shape=512x256 arm=repacked-w8_refusal=[cap_mb=1,placement_ask=stated_0,message=repacked Q4_K residency placement refused for the stated node: this host family states no NUMA nodes: sysfs per-node cpulists and the Linux placement lane exist on Linux measurement hosts only — a stated node id cannot be validated or honored where this host states no such node, so no promotion claim is possible and nothing was allocated.]
+q4k-widebatch shape=512x256 arm=auto count=8 threads=1 rounds=3 med_ms=1.740 min_ms=1.737 max_ms=1.830 stddev_ms=0.0526 band_pct=5.34 ns_per_mac=1.6598 gflops=1.205 weight_gbs=0.042
+q4k-widebatch shape=512x256 arm=streaming count=8 threads=1 rounds=3 med_ms=1.740 min_ms=1.680 max_ms=1.757 stddev_ms=0.0405 band_pct=4.43 ns_per_mac=1.6591 gflops=1.205 weight_gbs=0.042
+q4k-widebatch shape=512x256 arm=tile count=8 threads=1 rounds=3 med_ms=0.186 min_ms=0.171 max_ms=0.187 stddev_ms=0.0088 band_pct=8.67 ns_per_mac=0.1771 gflops=11.293 weight_gbs=0.397
+q4k-widebatch shape=512x256 count=8 arms_bit_parity=bit_identical

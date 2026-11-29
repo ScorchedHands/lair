@@ -1,0 +1,1 @@
+passive=0 auto=0 strict=0 stated_0=0

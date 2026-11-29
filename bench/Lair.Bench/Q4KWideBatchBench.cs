@@ -21,7 +21,7 @@ namespace Lair.Bench;
 /// the run-to-run jitter it claims to remove. An optional row-tile arm states the unpromoted Q4_K traversal crossover: this call's whole activation block staged once for the matrix, each weight row materialized one time with its own dequant kernel, and every accumulator chain fed from that hot staged row in a single walk instead of one re-walk per chain group — joined to the float bit-parity guard because staging copies operands and grouping only chooses which chains share a walk. An optional dispatch-schedule arm states the unpromoted static contiguous row
 /// partition crossover: identical kernels over the same fixture with each participant walking one contiguous range of canonical
     /// rows instead of claiming scheduling blocks dynamically, joined to the float bit-parity guard because only who walks a row
-    /// changes. An optional budget-gated repacked Q4_K residency arm prepares an AVX2-only backend's own resident copy under a stated cap and reads it back through the explicit seam; its divergence is classified as activation-quantization loss like integer arms, ineligible counts are skipped rather than refused mid-measurement, and over-cap preparations print refusal lines instead of timing anything. No production route or config posture changes.
+    /// changes. An optional budget-gated repacked Q4_K residency arm prepares an AVX2-only backend's own resident copy under a stated cap and reads it back through the explicit seam; its divergence is classified as activation-quantization loss like integer arms, ineligible counts are skipped rather than refused mid-measurement, and over-cap preparations print refusal lines instead of timing anything. Resident-copy arms can also state where their copies are placed (`--repacked-residency-node auto|N`, `--require-repacked-placement`): each arm publishes node ask/apply, affinity and memory-policy attempt statuses with the kernel's errno beside a refusal, first-touch traffic, per-node page counts from the host's own maps file (or the explicit unreadable posture), and its promotion-claim verdict; strict arms refuse when that proof is unavailable. Placement changes page locality only — no arm here changes what any kernel computes. No production route or config posture changes.
 
 /// </summary>
 internal static class Q4KWideBatchBench
@@ -44,6 +44,9 @@ internal static class Q4KWideBatchBench
         List<(int Rows, int Cols)> shapes = [(11_008, 2_048), (2_048, 11_008)]; // gate/up and down widths of Qwen2.5-3B hidden=2048, intermediate=11008
         List<int> residencyWidths = []; // each stated crossover adds a budget-gated resident-copy arm: an AVX2-only backend prepared under its own cap, reading that copy back through the explicit seam at or above this count.
         long repackedCapMegabytes = 0; // 0 means exact-fit rounded up per shape; a stated value either admits every residency arm or prints their refusal lines and leaves them out of timing.
+        Lair.Backends.Cpu.Q4KResidencyNodeAskMode? repackedNodeAsk = null; // the placement ask for resident-copy arms: unstated records passive facts only, `auto` asks for the node this backend's worker placement resolves onto, a stated id asks for that node exactly (and refuses when the host does not state it).
+        int repackedStatedNode = -1; // the node id beside a stated ask.
+        bool requireRepackedPlacement = false; // strict gate: an arm whose page locality cannot be proven prints its refusal line instead of being timed, and carries no promotion claim.
         List<int> rowTileWidths = []; // each stated crossover adds a float-classified row-tile arm: the same fixture walked through staging the whole activation block once for this matrix plus one materialized weight row feeding every chain, instead of re-walking that row per chain group.
 
         for (int i = 1; i < args.Length; i++)
@@ -250,6 +253,34 @@ internal static class Q4KWideBatchBench
                     }
 
                     break;
+                case "--repacked-residency-node":
+                    if (i + 1 >= args.Length)
+                    {
+                        Console.WriteLine("q4k-widebatch: option '--repacked-residency-node' needs a value");
+                        return 1;
+                    }
+
+                    string nodeArg = args[++i];
+
+                    if (string.Equals(nodeArg, "auto", StringComparison.OrdinalIgnoreCase))
+                    {
+                        repackedNodeAsk = Lair.Backends.Cpu.Q4KResidencyNodeAskMode.HostAuto; // the node this backend's worker placement resolves onto — where supported; unresolved asks record their refusal and stay measurable.
+                    }
+                    else if (!int.TryParse(nodeArg, NumberStyles.Integer, CultureInfo.InvariantCulture, out int statedNode) || statedNode < 0)
+                    {
+                        Console.WriteLine($"q4k-widebatch: invalid --repacked-residency-node '{nodeArg}' (expected auto or a non-negative node id)");
+                        return 1;
+                    }
+                    else
+                    {
+                        repackedNodeAsk = Lair.Backends.Cpu.Q4KResidencyNodeAskMode.Stated;
+                        repackedStatedNode = statedNode; // an id this host's cpulists do not name refuses that arm rather than measuring it unbound under a claimed node.
+                    }
+
+                    break;
+                case "--require-repacked-placement":
+                    requireRepackedPlacement = true; // strict gate beside the residency arms: no proof, no timing line — and unstated with this flag means an auto node ask.
+                    break;
                 default:
                     Usage();
                     return 1;
@@ -340,6 +371,15 @@ internal static class Q4KWideBatchBench
                 long autoCapMegabytes = (rows * Lair.Backends.Cpu.Q4KResidencyLayout.RepackedRowBytes(cols) + 1024L * 1024 - 1) / (1024L * 1024); // exact fit rounded up, so the default arm set measures admitted copies rather than gate refusals.
                 long effectiveCapMegabytes = repackedCapMegabytes == 0 ? autoCapMegabytes : repackedCapMegabytes;
 
+                // Candidate F's placement ask for these arms: unstated records passive facts and keeps measuring, a stated/auto ask asks the kernel for locality where this host can honor it, and strict mode refuses any arm whose proof is unavailable. A strict flag beside no node ask resolves to an auto ask, since passive recording can never carry a promotion claim by construction.
+                Lair.Backends.Cpu.Q4KResidencyNodeAskMode askMode = repackedNodeAsk ?? (requireRepackedPlacement ? Lair.Backends.Cpu.Q4KResidencyNodeAskMode.HostAuto : Lair.Backends.Cpu.Q4KResidencyNodeAskMode.Passive);
+                Lair.Backends.Cpu.Q4KResidencyPlacementRequest placementAsk = askMode switch
+                {
+                    Lair.Backends.Cpu.Q4KResidencyNodeAskMode.Stated => Lair.Backends.Cpu.Q4KResidencyPlacementRequest.Stated(repackedStatedNode, requireRepackedPlacement),
+                    Lair.Backends.Cpu.Q4KResidencyNodeAskMode.HostAuto => Lair.Backends.Cpu.Q4KResidencyPlacementRequest.HostAuto(requireRepackedPlacement),
+                    _ => Lair.Backends.Cpu.Q4KResidencyPlacementRequest.Passive,
+                };
+
                 foreach (int width in residencyWidths)
                 {
                     string name = $"repacked-w{width}";
@@ -347,17 +387,30 @@ internal static class Q4KWideBatchBench
 
                     try
                     {
-                        Lair.Backends.Cpu.Q4KRepackedMatrix matrix = backend.PrepareDenseQ4KResidency(weight, effectiveCapMegabytes);
+                        Lair.Backends.Cpu.Q4KRepackedMatrix matrix = backend.PrepareDenseQ4KResidency(weight, effectiveCapMegabytes, placementAsk);
                         repackedCopies.Add(name, matrix);
                         residencyArms.Add((name, backend)); // an admitted resident-copy arm is just another member of the same measured set.
 
                         repackedArmFacts += $" {name}_tuning=[q4k_repacked_residency_batch_width={backend.ResolvedTuning.Q4KRepackedResidencyBatchWidth},cap_mb={effectiveCapMegabytes},repacked_bytes={matrix.RepackedBytes},resident_backend_bytes={backend.PreparedQ4KResidencyBytes}]";
+
+                        if (requireRepackedPlacement)
+                        {
+                            repackedArmFacts += $" {name}_placement_gate=[strict=yes]";
+                        }
+
+                        if (matrix.PlacementFacts is Lair.Backends.Cpu.Q4KResidencyPlacementFacts facts)
+                        {
+                            repackedArmFacts += " " + facts.Describe(); // node ask/apply state, both attempt statuses with errno where the kernel gave one, first-touch traffic, per-node page counts or the explicit unreadable posture.
+
+                            Lair.Backends.Cpu.Q4KPlacementPromotionClaim claim = backend.EvaluateRepackedPlacementPromotion();
+                            repackedArmFacts += $" {name}_promotion_claim={(claim.Claimable ? "available" : "unavailable")}=[{claim.Reason}]"; // reporting only: a promotion-claim token never enables a route, and host throughput evidence is still what gates promotion.
+                        }
                     }
                     catch (Exception error) when (error is Lair.Backends.Cpu.Q4KRepackedResidencyException or OutOfMemoryException || error is OverflowException)
                     {
                         backend.Dispose(); // a refused arm has no copy to read back; its refusal line records the gate's own message instead.
 
-                        repackedRefusalNotes.Add($" shape={rows}x{cols} arm={name}_refusal=[cap_mb={effectiveCapMegabytes},message={error.Message}]");
+                        repackedRefusalNotes.Add($" shape={rows}x{cols} arm={name}_refusal=[cap_mb={effectiveCapMegabytes},placement_ask={(repackedNodeAsk is null ? (requireRepackedPlacement ? "auto_strict" : "passive") : askMode == Lair.Backends.Cpu.Q4KResidencyNodeAskMode.Stated ? $"stated_{repackedStatedNode}" : "auto")},message={error.Message}]");
                     }
                 }
             }
@@ -684,6 +737,6 @@ internal static class Q4KWideBatchBench
 
     private static void Usage()
     {
-        Console.WriteLine("q4k-widebatch [--threads N=1] [--reps R=3] [--shapes rowsxcols,...=11008x2048,2048x11008] [--counts 1,8,16,32,64] [--diag-scratch-g1] [--integer-dot] [--integer-chain-group 2,4,8] [--static-partition 8,16] [--row-tile 32,64] [--repacked-residency 8,16] [--repacked-cap-mb auto|N] (kernel-level attribution for the Q4_K batched dense dot: auto scratch route vs forced streaming fallback vs the unpromoted tile-executor arm (Q4_K crossover stated at 8; counts below it keep the batched-row walk), a chain-group-1 diagnostic, optionally the unpromoted integer-domain AVX2 Q4_K dot pinned at width 8 on an AVX2-only posture — each listed --integer-chain-group value adds another integer arm beside it at that stated shared-input grouping — optionally one arm per listed --static-partition crossover (the unpromoted dispatch schedule: identical kernels with contiguous per-participant canonical row ranges instead of dynamic block claiming; these arms join the float bit-parity guard because only who walks a row changes), optionally one float-classified row-tile arm per listed --row-tile crossover (the unpromoted traversal that stages this call's whole activation block once for the matrix and feeds every accumulator chain from one materialized weight row instead of re-walking that hot row per chain group; these arms join the bit-parity guard too, counts below an arm's stated width are skipped with the same eligibility tokens rather than duplicating the auto number, and a shape whose staged row block passes the seam's budget prints that refusal line instead of timing another traversal), and optionally one budget-gated repacked Q4_K residency arm per listed --repacked-residency width. Each resident-copy arm prepares its own AVX2-only backend copy under --repacked-cap-mb (default auto: exact fit rounded up per shape) or prints that arm's refusal line instead of timing it; counts below an arm's stated crossover are skipped with eligible_arms/skipped_below_stated_width tokens, and residency divergence from the float routes is classified as activation-quantization loss like integer arms. Resident-copy facts publish q4k_repacked_residency_batch_width/cap_mb/repacked_bytes/resident_backend_bytes; divergence from the float arms is classified for quantized arms only, while every arm publishes true med/min/max ms plus stddev_ms and band_pct dispersion across its own rotated rounds, ns/MAC, GFLOP/s and effective weight GB/s; arms share settle passes and rotated timing rounds like the committed Xeon runners; bench-only measurement seam - no posture or config change)");
+        Console.WriteLine("q4k-widebatch [--threads N=1] [--reps R=3] [--shapes rowsxcols,...=11008x2048,2048x11008] [--counts 1,8,16,32,64] [--diag-scratch-g1] [--integer-dot] [--integer-chain-group 2,4,8] [--static-partition 8,16] [--row-tile 32,64] [--repacked-residency 8,16] [--repacked-cap-mb auto|N] [--repacked-residency-node auto|N] [--require-repacked-placement] (kernel-level attribution for the Q4_K batched dense dot: auto scratch route vs forced streaming fallback vs the unpromoted tile-executor arm (Q4_K crossover stated at 8; counts below it keep the batched-row walk), a chain-group-1 diagnostic, optionally the unpromoted integer-domain AVX2 Q4_K dot pinned at width 8 on an AVX2-only posture — each listed --integer-chain-group value adds another integer arm beside it at that stated shared-input grouping — optionally one arm per listed --static-partition crossover (the unpromoted dispatch schedule: identical kernels with contiguous per-participant canonical row ranges instead of dynamic block claiming; these arms join the float bit-parity guard because only who walks a row changes), optionally one float-classified row-tile arm per listed --row-tile crossover (the unpromoted traversal that stages this call's whole activation block once for the matrix and feeds every accumulator chain from one materialized weight row instead of re-walking that hot row per chain group; these arms join the bit-parity guard too, counts below an arm's stated width are skipped with the same eligibility tokens rather than duplicating the auto number, and a shape whose staged row block passes the seam's budget prints that refusal line instead of timing another traversal), and optionally one budget-gated repacked Q4_K residency arm per listed --repacked-residency width. Each resident-copy arm prepares its own AVX2-only backend copy under --repacked-cap-mb (default auto: exact fit rounded up per shape) or prints that arm's refusal line instead of timing it; counts below an arm's stated crossover are skipped with eligible_arms/skipped_below_stated_width tokens, and residency divergence from the float routes is classified as activation-quantization loss like integer arms. Resident-copy facts publish q4k_repacked_residency_batch_width/cap_mb/repacked_bytes/resident_backend_bytes beside placement=[mode/node_asked/node_resolution/affinity/mempolicy/first_touch_pages/first_touch_bytes/pages_by_node/promotion_proof] tokens and a per-arm promotion_claim token; --repacked-residency-node auto asks for the node this backend's worker placement resolves onto, a stated id asks for that node exactly (an id no sysfs cpulist names refuses that arm rather than measuring it unbound), unstated records passive facts only, and --require-repacked-placement refuses any arm whose page locality cannot be proven - affinity plus MPOL_BIND attempts applied, this lane faulting every page window of the block from the preparing thread under a resolved node ask, and /proc/self/numa_maps attributing its counted pages to that node alone; on non-Linux hosts no proof is possible, so strict arms print their refusal line while passive/auto arms record unsupported/no-proof facts and keep measuring divergence from the float arms is classified for quantized arms only, while every arm publishes true med/min/max ms plus stddev_ms and band_pct dispersion across its own rotated rounds, ns/MAC, GFLOP/s and effective weight GB/s; arms share settle passes and rotated timing rounds like the committed Xeon runners; bench-only measurement seam - no posture or config change)");
     }
 }

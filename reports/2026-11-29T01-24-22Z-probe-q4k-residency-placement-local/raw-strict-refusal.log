@@ -1,0 +1,7 @@
+q4k-widebatch threads=1 reps=3 avx2=yes shapes=512x256 counts=8
+q4k-widebatch shape=512x256 stride_bytes=144 packed_mib=0.07 auto_tuning=[chain_group=8,max_scratch_cols=16384] streaming_tuning=[chain_group=8,max_scratch_cols=512] tile_tuning=[matmul_route_batch_width_q4k=8]
+q4k-widebatch shape=512x256 arm=repacked-w8_refusal=[cap_mb=1,placement_ask=auto_strict,message=repacked Q4_K residency strict placement gate refused for matrix 512x256: no Linux placement primitives on this host family: sched_setaffinity, set_mempolicy, first-touch policy placement and /proc/self/numa_maps exist on Linux measurement lanes only, so node-local residency cannot be proven here and no promotion claim is possible; no node was asked for: passive facts record what a host stated without asking it to place anything, which carries no locality proof. The copy is released rather than kept as an unproven residency, so no promotion claim can be built from these facts.]
+q4k-widebatch shape=512x256 arm=auto count=8 threads=1 rounds=3 med_ms=1.770 min_ms=1.745 max_ms=1.781 stddev_ms=0.0182 band_pct=2.01 ns_per_mac=1.6881 gflops=1.185 weight_gbs=0.042
+q4k-widebatch shape=512x256 arm=streaming count=8 threads=1 rounds=3 med_ms=1.750 min_ms=1.694 max_ms=1.925 stddev_ms=0.1206 band_pct=13.20 ns_per_mac=1.6686 gflops=1.199 weight_gbs=0.042
+q4k-widebatch shape=512x256 arm=tile count=8 threads=1 rounds=3 med_ms=0.214 min_ms=0.197 max_ms=0.228 stddev_ms=0.0155 band_pct=14.45 ns_per_mac=0.2039 gflops=9.809 weight_gbs=0.345
+q4k-widebatch shape=512x256 count=8 arms_bit_parity=bit_identical

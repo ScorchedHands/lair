@@ -1,5 +1,6 @@
 using System.Buffers;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
@@ -79,6 +80,9 @@ public sealed unsafe class Q4KRepackedMatrix : IDisposable
 {
     private byte* _buffer; // aligned resident rows: rows * blocksPerRow * 272 bytes
 
+    // Which allocator owns this block: an anonymous mapping (Linux placement lane, one dedicated VMA so per-node page counts describe exactly these bytes) or the backend's own aligned allocation. Placement recording chooses between them; every read of the block is identical either way.
+    private nint _mappedBase; // 0 when the block came from NativeMemory.AlignedAlloc
+
     internal Q4KRepackedMatrix(int rows, int cols, long packedBytes)
     {
         Rows = rows;
@@ -108,6 +112,12 @@ public sealed unsafe class Q4KRepackedMatrix : IDisposable
     /// <summary>Whether this copy still owns its resident block.</summary>
     public bool IsPrepared => _buffer is not null;
 
+    /// <summary>What this copy knows about its own page placement, or null when no placement measurement was asked for it. Reporting only: nothing in these facts changes what a read of this block computes.</summary>
+    internal Q4KResidencyPlacementFacts? PlacementFacts { get; private set; }
+
+    /// <summary>Whether the resident block is an anonymous mapping rather than the backend's aligned allocation — true only where the placement lane mapped it (Linux).</summary>
+    internal bool IsAnonymouslyMapped => _mappedBase != 0;
+
     internal byte* Buffer => _buffer;
 
     internal void Allocate()
@@ -124,6 +134,28 @@ public sealed unsafe class Q4KRepackedMatrix : IDisposable
         }
     }
 
+    /// <summary>Allocate this copy as one anonymous private mapping so first-touch policy and per-node page counts attribute these addresses alone. Returns false with the kernel's reason where this host has no such lane, leaving the caller on its aligned allocation.</summary>
+    internal bool TryAllocateAnonymous(out string error)
+    {
+        if (_buffer is not null)
+        {
+            throw new InvalidOperationException("a repacked Q4_K residency allocates exactly once");
+        }
+
+        (nint baseAddress, error) = Q4KResidencyPlacementInterop.MapAnonymousResidency(RepackedBytes);
+        if (baseAddress == 0)
+        {
+            return false; // no mapping lane on this host or the kernel refused it: the caller records that refusal beside its facts rather than claiming locality.
+        }
+
+        _mappedBase = baseAddress;
+        _buffer = (byte*)baseAddress; // a mapping is page-aligned, which covers every window offset these kernels walk — they read copy bytes through unaligned-safe AVX loads only.
+        error = string.Empty;
+        return true;
+    }
+
+    internal void RecordPlacementFacts(Q4KResidencyPlacementFacts facts) => PlacementFacts = facts; // preparation-time recording only: a read never updates these facts, and no kernel reads them.
+
     public void Dispose()
     {
         byte* buffer = _buffer;
@@ -133,7 +165,18 @@ public sealed unsafe class Q4KRepackedMatrix : IDisposable
             return; // disposal is idempotent: a copy already released holds no block.
         }
 
+        nint mappedBase = _mappedBase; // read before clearing so an anonymous mapping releases as a mapping, never through the aligned allocator's free.
+        long length = RepackedBytes;
+
         _buffer = null;
+        _mappedBase = 0;
+
+        if (mappedBase != 0)
+        {
+            _ = Q4KResidencyPlacementInterop.Unmap(mappedBase, checked((nuint)length)); // a refused unmap leaves the range held by process teardown: reported rather than thrown out of a dispose path.
+            return;
+        }
+
         NativeMemory.AlignedFree(buffer);
     }
 }
@@ -201,7 +244,17 @@ public sealed unsafe partial class CpuBackend
     /// above the stated ceiling, which throws naming both per-row costs, the packed/total byte counts, and the cap in megabytes. Nothing here
     /// clamps to fit: over-cap requests refuse whole, and no resolved posture reaches this call at all.
     /// </summary>
-    internal Q4KRepackedMatrix PrepareDenseQ4KResidency(WeightRef w, long weightsBudgetCapMegabytes)
+    internal Q4KRepackedMatrix PrepareDenseQ4KResidency(WeightRef w, long weightsBudgetCapMegabytes) =>
+        PrepareDenseQ4KResidency(w, weightsBudgetCapMegabytes, Q4KResidencyPlacementRequest.None); // today's path exactly: no placement ask, no facts recorded, aligned allocation.
+
+    /// <summary>
+    /// The same preparation with a placement ask attached (internal measurement seam only). A mode that names a node records what the kernel did
+    /// about it — affinity attempt, <c>MPOL_BIND</c> attempt, this lane's first-touch traffic over the resident block, and per-node page counts read
+    /// back off the host's own maps file — beside the prepared copy; a strict ask refuses when that proof is impossible rather than letting an
+    /// unproven residency carry promotion language. Every budget/format/rung refusal above answers unchanged whatever the placement ask states, no
+    /// mode here changes what any kernel reads (placement moves page locality only), and nothing in any resolved posture reaches either overload.
+    /// </summary>
+    internal Q4KRepackedMatrix PrepareDenseQ4KResidency(WeightRef w, long weightsBudgetCapMegabytes, Q4KResidencyPlacementRequest placement)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(weightsBudgetCapMegabytes);
 
@@ -255,17 +308,176 @@ public sealed unsafe partial class CpuBackend
 
         Q4KRepackedMatrix matrix = new(rows, cols, expectedPackedBytes);
 
+        if (placement.Mode == Q4KResidencyNodeAskMode.None)
+        {
+            fixed (byte* pSourceNone = w.Bytes)
+            {
+                matrix.Allocate();
+
+                try
+                {
+                    RepackQ4KRows(pSourceNone, matrix.Buffer, rows, cols);
+                }
+                catch
+                {
+                    matrix.Dispose();
+                    throw;
+                }
+            }
+
+            RegisterPreparedQ4KSource(w.Bytes, matrix);
+
+            Interlocked.Add(ref _repackedResidencyBytes, repackedBytes);
+            return matrix; // today's preparation exactly: nothing asked of the kernel, no facts recorded, aligned block.
+        }
+
+        // Candidate F's placement gate, evaluated before a single resident byte is claimed: an ask this host cannot honor at all refuses here rather than measuring an unbound copy under a claimed node. A strict proof demand beside a posture that asks the kernel for nothing is refused as an impossible combination — locality never asked for cannot be proven after the fact.
+        if (placement.RequireProof && placement.Mode is Q4KResidencyNodeAskMode.None or Q4KResidencyNodeAskMode.Passive)
+        {
+            throw new Q4KRepackedResidencyException(
+                "repacked Q4_K residency strict placement proof refused: a promotion claim needs an actual node ask ('auto' resolved from this backend's worker placement, or a stated node id), because locality that was never asked for cannot be proven afterwards — record passive facts instead, which carry no promotion claim.");
+        }
+
+        bool askRefused = false;
+        int? askedNode = null;
+        SortedSet<int>? nodeProcessors = null;
+        string nodeResolution = "no placement measurement asked";
+
+        switch (placement.Mode)
+        {
+            case Q4KResidencyNodeAskMode.Stated:
+                (askRefused, askedNode, nodeProcessors, nodeResolution) = ResolveStatedNode(placement.Node);
+                if (askRefused)
+                {
+                    throw new Q4KRepackedResidencyException(
+                        $"repacked Q4_K residency placement refused for the stated node: {nodeResolution} — a stated node id cannot be validated or honored where this host states no such node, so no promotion claim is possible and nothing was allocated.");
+                }
+
+                break;
+
+            case Q4KResidencyNodeAskMode.HostAuto:
+                (askedNode, nodeResolution) = Q4KResidencyPlacementInterop.ResolveHostAutoNode(_effectiveThreads);
+
+                if (askedNode is int autoNode)
+                {
+                    foreach ((int node, SortedSet<int> processors) in Q4KResidencyPlacementInterop.DetectNodeProcessorSets())
+                    {
+                        if (node == autoNode)
+                        {
+                            nodeProcessors = processors; // the same cpulist sysfs named for the node worker placement chose: this lane binds exactly that set.
+                            break;
+                        }
+                    }
+
+                    if (nodeProcessors is null)
+                    {
+                        askedNode = null;
+                        nodeResolution = $"worker placement resolved node {autoNode.ToString(CultureInfo.InvariantCulture)} but its cpulist could not be read, so no affinity ask can be made";
+                    }
+                }
+
+                break; // an unresolved auto ask records its refusal and continues measuring — the passive posture this mode degrades to.
+
+            case Q4KResidencyNodeAskMode.Passive:
+                nodeResolution = "passive: facts recorded from what this host states, with no affinity or memory-policy ask made";
+                break;
+        }
+
+        // A resolved node ask gets an anonymous mapping rather than the backend's aligned allocation: only a dedicated VMA lets per-node page counts describe these bytes instead of whatever else shares one heap region. An unresolved ask keeps today's allocator and reports what it could not prove.
+        bool mappedAnonymously = false;
+
+        if (askedNode is not null)
+        {
+            mappedAnonymously = matrix.TryAllocateAnonymous(out string mappingError);
+
+            if (!mappedAnonymously)
+            {
+                nodeResolution += $" | anonymous residency mapping refused ({mappingError}); falling back to the aligned block, which cannot carry a promotion claim";
+            }
+        }
+
+        // The asks run in the order the kernel needs them: bind this thread to the node's cpulist, ask MPOL_BIND for its pages, fault every page window from that same thread (first-touch placement decides which node each lands on), then unpack — which faults whatever windows remain under the very same policy. Placement moves page locality only; nothing here reaches kernel arithmetic or output bytes.
+        Q4KPlacementAttempt affinityAttempt = askedNode is int bindNode && nodeProcessors is not null
+            ? Q4KResidencyPlacementInterop.BindCurrentThreadToNode(nodeProcessors, bindNode)
+            : Q4KPlacementAttempt.NotRequested(placement.Mode == Q4KResidencyNodeAskMode.HostAuto ? "no node resolved from this host's worker placement" : "no node ask made");
+
+        Q4KPlacementAttempt policyAttempt = askedNode is int policyNode && affinityAttempt.Applied
+            ? Q4KResidencyPlacementInterop.TryBindMemoryPolicyToNode(policyNode)
+            : Q4KPlacementAttempt.NotRequested("memory policy placement follows a resolved node ask and its affinity binding");
+
+        long firstTouchPages;
+
         fixed (byte* pSource = w.Bytes)
         {
-            matrix.Allocate();
+            if (!mappedAnonymously)
+            {
+                matrix.Allocate(); // today's allocator for an unresolved or unmappable ask.
+            }
+
+            firstTouchPages = Q4KResidencyPlacementInterop.Supported
+                ? Q4KResidencyPlacementInterop.FirstTouchPages(matrix.Buffer, matrix.RepackedBytes)
+                : 0L; // no policy-placement lane on this host family: the facts report that rather than pretending traffic.
 
             try
             {
-                RepackQ4KRows(pSource, matrix.Buffer, rows, cols);
+                RepackQ4KRows(pSource, matrix.Buffer, rows, cols); // the unpacking pass faults this block's remaining page windows from this same thread: placement decides where they land, never what any row computes.
+            }
+            finally
+            {
+                if (policyAttempt.Applied)
+                {
+                    Q4KPlacementAttempt cleared = Q4KResidencyPlacementInterop.ClearMemoryPolicy(); // the ask ends with this preparation so no later allocation of this thread inherits an unreported binding; pages already faulted stay where they landed.
+
+                    if (!cleared.Applied)
+                    {
+                        nodeResolution += $" | memory policy reset refused ({cleared.Description})";
+                    }
+                }
+            }
+
+            try
+            {
+                (bool mapsReadable, int mapEntries, Dictionary<string, long> pagesByNode) = Q4KResidencyPlacementInterop.ReadPageMaps((nint)(nuint)matrix.Buffer, matrix.RepackedBytes);
+
+                if (mapsReadable && mapEntries == 0)
+                {
+                    nodeResolution += " | numa_maps read but stated no range entry covering this block"; // an unattributed range is a reported absence, never a zero-locality claim.
+                }
+
+                (bool proofAvailable, string proofReason) = Q4KResidencyPlacementInterop.EvaluateProof(
+                    askedNode is not null,
+                    askedNode,
+                    affinityAttempt,
+                    policyAttempt,
+                    firstTouchPages,
+                    repackedBytes,
+                    mapsReadable,
+                    pagesByNode);
+
+                matrix.RecordPlacementFacts(new Q4KResidencyPlacementFacts(
+                    LinuxPrimitivesSupported: Q4KResidencyPlacementInterop.Supported,
+                    Mode: placement.Mode,
+                    RequestedNode: askedNode,
+                    NodeResolution: nodeResolution,
+                    AffinityAttempt: affinityAttempt,
+                    MemoryPolicyAttempt: policyAttempt,
+                    FirstTouchBytes: Math.Min(matrix.RepackedBytes, firstTouchPages * Q4KResidencyPlacementInterop.PageSize),
+                    FirstTouchPages: (int)firstTouchPages,
+                    NumaMapsReadable: mapsReadable,
+                    PagesByNode: pagesByNode,
+                    PromotionProofAvailable: proofAvailable,
+                    ProofReason: proofReason));
+
+                if (placement.RequireProof && !proofAvailable)
+                {
+                    throw new Q4KRepackedResidencyException(
+                        $"repacked Q4_K residency strict placement gate refused for matrix {rows}x{cols}: {proofReason}. The copy is released rather than kept as an unproven residency, so no promotion claim can be built from these facts.");
+                }
+
             }
             catch
             {
-                matrix.Dispose();
+                matrix.Dispose(); // a refusal or a failed maps read releases the block it just claimed: nothing stays resident behind a refused gate.
                 throw;
             }
         }
@@ -453,6 +665,87 @@ public sealed unsafe partial class CpuBackend
 
         _q4kResidencyBySource.Clear();
         System.Threading.Interlocked.Exchange(ref _repackedResidencyBytes, 0L);
+    }
+
+    /// <summary>Resolve a stated node id against what this host states. Refusal is the answer for an id no cpulist names — measuring it unbound under a claimed ask would be exactly the locality claim this gate exists to withhold.</summary>
+    private static (bool Refused, int? Node, SortedSet<int>? Processors, string Resolution) ResolveStatedNode(int node)
+    {
+        if (!Q4KResidencyPlacementInterop.Supported)
+        {
+            return (true, null, null, $"this host family states no NUMA nodes: sysfs per-node cpulists and the Linux placement lane exist on Linux measurement hosts only");
+        }
+
+        List<(int Node, SortedSet<int> Processors)> stated = Q4KResidencyPlacementInterop.DetectNodeProcessorSets();
+
+        foreach ((int candidate, SortedSet<int> processors) in stated)
+        {
+            if (candidate == node)
+            {
+                return (false, candidate, processors, $"stated node {node.ToString(CultureInfo.InvariantCulture)} resolved from sysfs cpulists ({processors.Count.ToString(CultureInfo.InvariantCulture)} processor ids)");
+            }
+        }
+
+        string known = stated.Count == 0 ? "none" : string.Join(',', stated.Select(pair => pair.Node.ToString(CultureInfo.InvariantCulture)));
+
+        return (true, null, null, $"node {node.ToString(CultureInfo.InvariantCulture)} is not a node this host states ({known})");
+    }
+
+    /// <summary>Placement facts recorded for every copy this backend prepared under a placement ask; copies prepared without one hold none. Reporting only — no read of any resident block consults these.</summary>
+    internal IReadOnlyList<Q4KResidencyPlacementFacts> PreparedQ4KPlacementFacts
+    {
+        get
+        {
+            List<Q4KResidencyPlacementFacts> recorded = [];
+
+            foreach (Q4KRepackedMatrix matrix in _q4kResidencyBySource.Values)
+            {
+                if (matrix.PlacementFacts is Q4KResidencyPlacementFacts facts)
+                {
+                    recorded.Add(facts); // an unasked copy records nothing and contributes no fact to a promotion-claim reading.
+                }
+            }
+
+            return recorded;
+        }
+    }
+
+    /// <summary>
+    /// The promotion-claim answer across this backend's prepared copies: claimable only when every copy that was asked for a node can prove its own
+    /// page locality. Reporting only — this never enables a route, changes a traversal, or claims throughput; it is what refuses the language when
+    /// placement cannot be shown (and on a non-Linux host it always refuses, naming why).
+    /// </summary>
+    internal Q4KPlacementPromotionClaim EvaluateRepackedPlacementPromotion()
+    {
+        IReadOnlyList<Q4KResidencyPlacementFacts> facts = PreparedQ4KPlacementFacts;
+
+        if (facts.Count == 0)
+        {
+            return new Q4KPlacementPromotionClaim(false, $"no repacked Q4_K residency was prepared under a placement ask on this backend ({_q4kResidencyBySource.Count.ToString(CultureInfo.InvariantCulture)} copies resident), so there is nothing to prove"); // an unasked copy is not evidence of anything.
+        }
+
+        foreach (Q4KResidencyPlacementFacts fact in facts)
+        {
+            if (!fact.PromotionProofAvailable)
+            {
+                return new Q4KPlacementPromotionClaim(false, $"prepared copy {(fact.RequestedNode?.ToString(CultureInfo.InvariantCulture) ?? "unasked")} cannot prove its page locality: {fact.ProofReason}"); // one unproven copy is enough to withhold the claim.
+            }
+        }
+
+        if (!Q4KResidencyPlacementInterop.Supported)
+        {
+            return new Q4KPlacementPromotionClaim(false, "no Linux placement primitives on this host family: affinity, memory policy, first-touch and /proc/self/numa_maps facts exist on Linux measurement lanes only, so no repacked residency promotion claim is possible here"); // defensive: a proof cannot exist without the lane that produced it.
+        }
+
+        long provenPages = 0;
+        foreach (Q4KResidencyPlacementFacts fact in facts)
+        {
+            foreach (long pages in fact.PagesByNode.Values)
+            {
+                provenPages += pages;
+            }
+        }
+
+        return new Q4KPlacementPromotionClaim(true, $"{facts.Count.ToString(CultureInfo.InvariantCulture)} prepared copies carry node-local first-touch proof beside their worker-execution affinity ({provenPages.ToString(CultureInfo.InvariantCulture)} host-mapped pages attributed); promotion still waits on committed target-host evidence, which these facts do not provide");
     }
 
     private string useAvx2Note() => _useAvx2
