@@ -92,7 +92,7 @@ internal static unsafe class Q4KResidencyPlacementInterop
     /// <summary>The page granularity this seam first-touches and counts: the kernel's own base page size on x86-64.</summary>
     public const int PageSize = 4096;
 
-    private const long SysSetMempolicy = 239; // x86-64 syscall table value — glibc carries no wrapper for the NUMA policy calls, so this lane reaches them through libc's own syscall(), exactly as the loader's measurement lane does.
+    private const long SysSetMempolicy = 238; // x86-64 asm/unistd_64.h value for set_mempolicy (get_mempolicy is 239) — glibc carries no wrapper for the NUMA policy calls, so this lane reaches them through libc's own syscall(), exactly as the loader's measurement lane does.
     private const int MemPolicyDefault = 0;
     private const int MemPolicyBind = 2;
 
@@ -187,8 +187,8 @@ internal static unsafe class Q4KResidencyPlacementInterop
             return new Q4KPlacementAttempt(false, $"node {node.ToString(CultureInfo.InvariantCulture)} states no processor ids to bind this thread to");
         }
 
-        // Multi-word cpu_set_t: a node cpulist can name ids past group zero (the lab host's do), which is the same mask shape ThreadAffinity.BuildProcessorMask builds for worker pinning — this lane hands that exact layout to sched_setaffinity and keeps the errno.
-        int bytes = Math.Max(1, (processors.Max / 8) + 1);
+        // Multi-word cpu_set_t sized for this host's possible cpus, not merely the node list it binds to: a node cpulist can name ids past group zero (the lab host's do), and a mask narrower than the kernel's own cpumask is refused rather than accepted. This lane hands that exact layout to sched_setaffinity and keeps the errno.
+        int bytes = AffinityCpuSetByteLength(processors.Max);
 
         byte[] cpuSet = new byte[bytes];
         foreach (int id in processors)
@@ -244,7 +244,7 @@ internal static unsafe class Q4KResidencyPlacementInterop
             return null;
         }
 
-        int bytes = Math.Max(1, (maxKnownProcessorId / 8) + 1); // a cpu_set_t must cover every id this host can name: node cpulists and logical ids above Environment.ProcessorCount both matter here.
+        int bytes = AffinityCpuSetByteLength(maxKnownProcessorId); // a cpu_set_t must cover every id this host can name: node cpulists, logical ids above Environment.ProcessorCount, and the kernel's own possible-cpu width all matter here.
         byte[] mask = new byte[bytes];
 
         return SchedGetAffinity(0, (nuint)bytes, mask) >= 0 ? (mask, bytes) : null; // unreadable affinity is reported by the caller as a missing restore rather than guessed from an empty mask.
@@ -470,6 +470,15 @@ internal static unsafe class Q4KResidencyPlacementInterop
 
     private static string FormatIdRange(SortedSet<int> processors) =>
         processors.Count == 0 ? "empty" : $"{processors.Min.ToString(CultureInfo.InvariantCulture)}-{processors.Max.ToString(CultureInfo.InvariantCulture)} ({processors.Count.ToString(CultureInfo.InvariantCulture)} ids)";
+
+    /// <summary>cpu_set_t byte length for an affinity ask on this host: at least 1024 bytes and wide enough for every id /sys/devices/system/cpu/possible names, falling back to Environment.ProcessorCount when that file is unreadable. A mask narrower than the kernel's own cpumask makes sched_getaffinity refuse, which would cost a preparing-thread restore without any errno reaching the caller, so a node cpulist max alone is never trusted.</summary>
+    private static int AffinityCpuSetByteLength(int knownProcessorId)
+    {
+        SortedSet<int>? possible = WorkerPlacement.ParseCpuList(ReadSysfsText("/sys/devices/system/cpu/possible"));
+        int highest = Math.Max(Math.Max(knownProcessorId, Environment.ProcessorCount - 1), possible is not null && possible.Count > 0 ? possible.Max : 0);
+
+        return Math.Max(1024, (highest / 8) + 1);
+    }
 
     private static string? ReadSysfsText(string path)
     {

@@ -20,7 +20,7 @@ public static class LinuxPlacementInterop
     private const int MadvHugePage = 14;
     public const int MadvWillNeed = 3;
 
-    private const long SysSetMempolicy = 239; // x86-64 syscall table value: glibc carries no wrapper for the NUMA policy calls, so this lane reaches them through libc's own syscall().
+    private const long SysSetMempolicy = 238; // x86-64 asm/unistd_64.h value for set_mempolicy (get_mempolicy is 239): glibc carries no wrapper for the NUMA policy calls, so this lane reaches them through libc's own syscall().
     private const int MemPolicyDefault = 0;
     private const int MemPolicyBind = 2;
 
