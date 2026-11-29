@@ -22,7 +22,7 @@ dotnet test Lair.sln --filter Category=Kernel # kernel oracle comparisons
 ```
 
 
-Test categories: `Loader`, `Moe`, `Tokenizer`, `Template`, `TemplateDiagnostics`, `TemplateParity`, `Serve`, `MinjaSyntax`, `MinjaEval`, `MinjaStatements`, `MinjaFilters`, `MinjaChat`, `MinjaLimits`, `Kernel`, `CpuTuning`, `Layers`, `Kv`, `Sampling`, `Api`, `Cli`, `Config`, `ToolCalls`, `Parity`, `Calib`, `Concurrency`, `Prefill`, `Cache`, `Cancel`, `HotReload`, `Metrics`, `Scheduling`, `Budget`, `Embeddings`, `Affinity`, `MonitorUi`, `WebUi`, `Cuda`, `MonitorCounters`, `Parity-Hybrid`.
+Test categories: `Loader`, `Moe`, `Tokenizer`, `Template`, `TemplateDiagnostics`, `TemplateParity`, `Serve`, `MinjaSyntax`, `MinjaEval`, `MinjaStatements`, `MinjaFilters`, `MinjaChat`, `MinjaLimits`, `Kernel`, `CpuTuning`, `Layers`, `Kv`, `Sampling`, `Api`, `Cli`, `Config`, `ToolCalls`, `Parity`, `Calib`, `Concurrency`, `Prefill`, `Cache`, `Cancel`, `HotReload`, `Metrics`, `Scheduling`, `Budget`, `Embeddings`, `Affinity`, `MonitorUi`, `WebUi`, `Cuda`, `MonitorCounters`, `Parity-Hybrid`, `Mtp`.
 
 Model acquisition gates run through the hub transport seam with local or mocked stand-ins (`Category=Loader|Config|Api|Metrics|Cli`); no automated test requires live network.
 
@@ -87,6 +87,10 @@ Kernel microbenchmarks (fused dequant GEMV, blocked matmul, and scalar oracle co
 ### Attention accumulator attribution
 
 `encoder-attention [--model <path>] [--threads N] [--reps R (min 3)] [--lengths a,b,c]` measures encoder-side attention accumulator cost over real fixtures: this build's bidirectional kernel against a bench-local scalar twin of that kernel as it stood before its accumulator loops were vectorized, bit-parity guarded between arms, publishing per-arm median/min/max wall ms with `stddev_ms` and `band_pct` plus whole-encode wall medians. Committed posture lives in `reports/2026-11-29T05-29-51Z-optimize-bidirectional-accumulator-local`; the new attention kernel lanes run under the same Release `Category=Kernel` gate listed below, and Parity stays untouched because no route selection changed.
+
+### Drafting seam measurement
+
+`mtp [--model path] [--threads N] [--context C] [--decode T] [--windows W] [--draft-window D]` measures the drafting seam on the pinned SmolLM-135M F16 fixture across both verify postures: scripted oracle and always-wrong heads through `SpeculativeDecoder` (one decode step per consulted position) and through `BatchedDraftVerifier` (one bounded window forward per boundary), each arm against an undrafted greedy baseline of identical sampling posture, one continuous drafted run under a single generation ceiling spanning the harness's warm-up and timed windows. The verb prints per-arm median/min/max tok/s, accept-rate tallies, batched-vs-sequential multipliers and `windowForwards`, plus per-window stream equality against the reference continuation and an explicit tally-parity line; any mismatch fails its exit code. Committed posture lives in `reports/2026-11-29T08-32-07Z-optimize-mtp-batched-verify-local`. The seam's own correctness gate is `dotnet test Lair.sln -c Release --filter Category=Mtp` (serialized with the other real-model suites through the `model-loaded` collection); nothing here changes a served route or config default.
 
 ### Measurement-seam pins
 

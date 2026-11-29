@@ -2235,20 +2235,20 @@ public sealed class TransformerModel : IDisposable
     // to the blocked matmul; attention stays on the same per-row causal kernel either way. The row-tiled variant
     // carries the FP32 attention kernels, so a quantized pair — whose selection is pinned to gemv at open — never
     // reaches that arm.
-    private void RunPrefillWindow<TSeq, TR>(IReadOnlyList<int> tokens, int offset, int rows, int basePosition, TSeq kv, bool emitLogits, ActivationFamily act, TR attention)
+    private void RunPrefillWindow<TSeq, TR>(IReadOnlyList<int> tokens, int offset, int rows, int basePosition, TSeq kv, bool emitLogits, ActivationFamily act, TR attention, Span<float> allRowLogits = default)
         where TSeq : class, IKvSequence
         where TR : IKvAttentionRoute<TSeq>
     {
         switch (_prefillKernel)
         {
             case PrefillKernel.GemV:
-                PrefillWindow(tokens, offset, rows, basePosition, kv, emitLogits, denseMatmul: false, act, attention);
+                PrefillWindow(tokens, offset, rows, basePosition, kv, emitLogits, denseMatmul: false, act, attention, allRowLogits);
                 break;
 
             case PrefillKernel.Tiled:
                 if (kv is SequenceKv tiledKv)
                 {
-                    PrefillWindowTiled(tokens, offset, rows, basePosition, tiledKv, emitLogits, act);
+                    PrefillWindowTiled(tokens, offset, rows, basePosition, tiledKv, emitLogits, act, allRowLogits);
                 }
                 else
                 {
@@ -2258,7 +2258,7 @@ public sealed class TransformerModel : IDisposable
                 break;
 
             case PrefillKernel.Gemm:
-                PrefillWindow(tokens, offset, rows, basePosition, kv, emitLogits, denseMatmul: true, act, attention);
+                PrefillWindow(tokens, offset, rows, basePosition, kv, emitLogits, denseMatmul: true, act, attention, allRowLogits);
                 break;
 
             default:
@@ -2327,7 +2327,7 @@ public sealed class TransformerModel : IDisposable
         WeightPass(engine, inputs, count, value, outV, denseMatmul);
     }
 
-    private void PrefillWindow<TSeq, TR>(IReadOnlyList<int> tokens, int offset, int rows, int basePosition, TSeq kv, bool emitLogits, bool denseMatmul, ActivationFamily act, TR attention)
+    private void PrefillWindow<TSeq, TR>(IReadOnlyList<int> tokens, int offset, int rows, int basePosition, TSeq kv, bool emitLogits, bool denseMatmul, ActivationFamily act, TR attention, Span<float> allRowLogits = default)
         where TSeq : class, IKvSequence
         where TR : IKvAttentionRoute<TSeq>
     {
@@ -2531,7 +2531,11 @@ public sealed class TransformerModel : IDisposable
             }
         }
 
-        if (emitLogits)
+        if (!allRowLogits.IsEmpty)
+        {
+            RunAllRowOutputHead(rows, curStream, act, allRowLogits);
+        }
+        else if (emitLogits)
         {
             long logitsStart = BeginDenseProfile();   // the window's output head: final-row norm plus the lm_head traversal with its bias and softcap tail
 
@@ -2554,6 +2558,36 @@ public sealed class TransformerModel : IDisposable
         }
     }
 
+    // Every row of a batched draft-verify window reaches the output head: each row's own final norm into this family's projection carrier (free as soon as the layer loop has folded its last sublayer), one lm_head traversal across the whole window, then the same bias and softcap tail a single-token forward applies. Each row lands exactly where that token's own decode step would have left it — which is what makes reading drafted positions off one window comparable to sampling them one forward at a time.
+    private void RunAllRowOutputHead(int rows, Span<float> curStream, ActivationFamily act, Span<float> allRowLogits)
+    {
+        int hidden = Plan.HiddenSize;
+
+        long logitsStart = BeginDenseProfile();   // the window's output head: every row's norm plus one lm_head traversal across the whole window
+
+        for (int r = 0; r < rows; r++)
+        {
+            ApplyNorm(curStream.Slice(r * hidden, hidden), _outputNormWeight, _outputNormBias, act.BatchProj.AsSpan(r * hidden, hidden));
+        }
+
+        LogicalTensor lmHead = _output ?? _tokenEmbd; // tied weights reuse the token-embedding rows as logits
+        ReadOnlySpan<byte> headBytes = _weights.Resolve(lmHead);
+        IBackend finalEngine = _prefillSpans[^1].Backend;
+        finalEngine.GemvBatch(act.BatchProj.AsSpan(0, rows * hidden), rows, new WeightRef(headBytes, lmHead.Shape, lmHead.Format), allRowLogits);
+
+        if (_outputBias is not null)
+        {
+            for (int r = 0; r < rows; r++)
+            {
+                AddBias(allRowLogits.Slice(r * Plan.VocabSize, Plan.VocabSize), _outputBias);
+            }
+        }
+
+        ApplyFinalLogitSoftcap(allRowLogits);
+
+        AccumulateDenseProfile(ref _denseLogitsTicks, logitsStart);
+    }
+
     // One sub-batch of a prefill window on the row-tiled route: the same streams, positions, norms, RoPE, K/V writes,
     // batched weight passes, and residual adds the batched-row window runs — attention alone differs. Where the
     // batched-row route walks each row through the causal kernel on its own, this route hands the whole sub-batch to
@@ -2561,7 +2595,7 @@ public sealed class TransformerModel : IDisposable
     // and applies it to every row whose own causal selection covers it, while each row advances its own online-softmax
     // state in the preallocated row-state buffers in exactly the order its per-row kernel would have run it. Only the
     // window's final row reaches the output head, exactly as on the batched-row route.
-    private void PrefillWindowTiled(IReadOnlyList<int> tokens, int offset, int rows, int basePosition, SequenceKv kv, bool emitLogits, ActivationFamily act)
+    private void PrefillWindowTiled(IReadOnlyList<int> tokens, int offset, int rows, int basePosition, SequenceKv kv, bool emitLogits, ActivationFamily act, Span<float> allRowLogits = default)
     {
         int hidden = Plan.HiddenSize;
         int qkvRegion = Plan.HeadCount * Plan.HeadDim;
@@ -2771,7 +2805,11 @@ public sealed class TransformerModel : IDisposable
             }
         }
 
-        if (emitLogits)
+        if (!allRowLogits.IsEmpty)
+        {
+            RunAllRowOutputHead(rows, curStream, act, allRowLogits);
+        }
+        else if (emitLogits)
         {
             long logitsStart = BeginDenseProfile();   // the window's output head: final-row norm plus the lm_head traversal with its bias and softcap tail
 
@@ -2843,6 +2881,112 @@ public sealed class TransformerModel : IDisposable
     /// identical to <see cref="LastLogits"/> for a shared posture, and lane-owned storage that no decode-side forward ever writes when dedicated.
     /// </summary>
     internal Span<float> PrefillRouteLogits() => _laneAct.FinalLogits.AsSpan();
+
+    /// <summary>Ceiling on the rows one batched draft-verify window may carry through this engine in a single sub-batch: its decode-side family's row capacity, never below <see cref="MaxBatchSequences"/>.</summary>
+    internal int MaxDraftVerifyRows => _rowCapacity;
+
+    private float[] _draftVerifyLogits = [];
+
+    /// <summary>
+    /// Forwards one bounded draft-verify window over a scratch sequence in a single sub-batch and returns every row's logits, laid out as
+    /// <c>logits[row * vocabSize + token]</c>. Each row seeds its own residual stream from its token's embedding row at the absolute position the
+    /// scratch sequence appends it to, keeps its own norms and RoPE, and attends causally over exactly the positions at or before its own —
+    /// earlier rows of this window included, later ones excluded — through the same route a prompt window runs. Every dense weight matrix of the
+    /// engine is traversed once for the whole window instead of once per row, so the rows carry one shared weight pass; each row's logits land where
+    /// that token forwarded alone at its own position would have left them. Nothing here samples or decides anything: acceptance lives with the
+    /// drafting seam that reads these rows, and this forward writes only into <paramref name="scratchKv"/>, never into a served sequence. The returned
+    /// span is owned by the model — valid until this engine's next forward of any kind — and it does not touch what <see cref="LastLogits"/> reports.
+    /// </summary>
+    /// <exception cref="ArgumentException">The window holds no rows.</exception>
+    /// <exception cref="ArgumentOutOfRangeException">A token id is outside the vocabulary (the window route's own check).</exception>
+    /// <exception cref="InvalidOperationException">
+    /// The window exceeds this engine's <see cref="MaxDraftVerifyRows"/> ceiling, its positions would pass this model's max context, this engine opened
+    /// on the bounded synthetic qwen4exp seam, or this engine opened a quantized KV pair — draft verification commits verified rows back into a served
+    /// sequence through float KV views, and no quantized copy route exists in this build.
+    /// </exception>
+    internal Span<float> DraftVerifyWindow(IReadOnlyList<int> windowTokens, IKvSequence scratchKv)
+    {
+        ArgumentNullException.ThrowIfNull(windowTokens);
+        ArgumentNullException.ThrowIfNull(scratchKv);
+
+        RequireDraftVerifySeam(nameof(DraftVerifyWindow));
+
+        int rows = windowTokens.Count;
+        if (rows == 0)
+        {
+            throw new ArgumentException("a draft-verify window must carry at least one row.", nameof(windowTokens));
+        }
+
+        if (rows > MaxDraftVerifyRows)
+        {
+            throw new InvalidOperationException(
+                $"a {rows}-row draft-verify window exceeds this engine's verify ceiling of {MaxDraftVerifyRows} rows: " +
+                "one bounded sub-batch carries the whole window, and a wider window needs its own seam.");
+        }
+
+        SequenceKv scratch = ServeSequence<SequenceKv>(scratchKv);
+        int basePosition = scratch.Length;
+        if (basePosition + rows > MaxContextTokens)
+        {
+            throw new InvalidOperationException(
+                $"{rows} draft-verify rows starting at position {basePosition} exceed this model's max context of {MaxContextTokens}.");
+        }
+
+        if (_draftVerifyLogits.Length < rows * Plan.VocabSize)
+        {
+            _draftVerifyLogits = new float[MaxDraftVerifyRows * Plan.VocabSize]; // sized once for the widest window this seam can run, and only when the seam runs at all
+        }
+
+        Span<float> logits = _draftVerifyLogits.AsSpan(0, rows * Plan.VocabSize);
+
+        long forwardStart = BeginDenseProfile();   // one batched draft-verify window as a whole, beside the stage totals its layers accumulated
+
+        RunPrefillWindow(windowTokens, offset: 0, rows, basePosition, scratch, emitLogits: false, _decodeAct, _floatAttention!, allRowLogits: logits);
+
+        AccumulateDenseProfile(ref _denseTotalTicks, forwardStart);
+
+        return logits;
+    }
+
+    /// <summary>
+    /// Copies one token position's K and V region for every layer from one sequence of this engine's opened pair to another. The bytes move through
+    /// the pool's own per-token views with no decode/requantize step, so what lands in <paramref name="target"/> is bit-for-bit what
+    /// <paramref name="source"/> holds — which is how a drafted run commits exactly the rows verification accepted and nothing else. Both positions
+    /// must already exist on their sequences: this copies regions, it never reserves slots.
+    /// </summary>
+    internal void CopyDraftVerifiedTokenRegion(IKvSequence source, int sourcePosition, IKvSequence target, int targetPosition)
+    {
+        ArgumentNullException.ThrowIfNull(source);
+        ArgumentNullException.ThrowIfNull(target);
+
+        RequireDraftVerifySeam(nameof(CopyDraftVerifiedTokenRegion));
+
+        SequenceKv from = ServeSequence<SequenceKv>(source);
+        SequenceKv to = ServeSequence<SequenceKv>(target);
+
+        for (int layer = 0; layer < Plan.LayerCount; layer++)
+        {
+            to.WriteK(targetPosition, layer, from.ReadK(sourcePosition, layer));
+            to.WriteV(targetPosition, layer, from.ReadV(sourcePosition, layer));
+        }
+    }
+
+    // What the draft-verify seam refuses today and says so about: the bounded synthetic qwen4exp forwards have no persistent production caches to copy verified rows into, and a quantized KV pair has no region-copy route in this build — the seam names both sides rather than running some other posture behind them.
+    private void RequireDraftVerifySeam(string seamName)
+    {
+        if (_qwen4Exp is not null)
+        {
+            throw Qwen4ExpServingRefusal(seamName);
+        }
+
+        if (!_kvFormats.IsFloatStorage)
+        {
+            throw new InvalidOperationException(
+                $"this model opened kv k='{KvSideFormatNames.Of(_kvFormats.K)}' v='{KvSideFormatNames.Of(_kvFormats.V)}': " +
+                $"{seamName} commits verified rows back into a served sequence through float KV views, and no quantized region-copy route exists in this build — " +
+                "draft verification runs the FP32 KV posture here.");
+        }
+    }
 
     /// <summary>The resolved dedicated prefill-lane layout this engine opened with — null for every shared-posture model. Internal diagnostics for hosts and tests.</summary>
     internal PrefillLaneLayout? DedicatedPrefillLane => _prefillsLane;

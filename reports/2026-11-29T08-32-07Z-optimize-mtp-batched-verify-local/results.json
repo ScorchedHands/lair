@@ -1,0 +1,31 @@
+{
+  "as_of": "2026-11-29",
+  "tool": "dotnet run --project bench/Lair.Bench -c Release -- mtp (bench verb mtp, MtpDraftBench.cs)",
+  "model_file": "models/SmolLM-135M-Instruct-F16.gguf",
+  "model_bytes": 270885792,
+  "geometry": { "arch": "llama", "layers": 30, "hidden": 576, "vocab": 49152 },
+  "kv_posture": "FP32 (float KV pair required by the draft-verify seam)",
+  "backend_path": "CPU backend with explicit thread quota, AVX2 allowed; decode steps single-vector route; verify windows prompt-window row route with all-row output head",
+  "run_shape": { "context": 256, "decode_tokens_per_window": 32, "timed_windows": 3, "warm_up_advances": 1, "generation_ceiling_tokens": 129, "block_tokens": 8 },
+  "engine_seam_facts": { "max_draft_verify_rows": 32, "refusals": ["qwen4exp engine", "quantized KV pair (no quantized region-copy route in this build)", "window wider than MaxDraftVerifyRows", "positions past max context"] },
+  "postures": [
+    { "threads": 4, "draft_window": 1, "baseline_med_tok_s": 74.468, "sequential_oracle_med_tok_s": 73.305, "batched_oracle_med_tok_s": 42.935, "batched_wrong_med_tok_s": 49.356, "oracle_vs_baseline": 0.5766, "oracle_vs_sequential": 0.5857, "wrong_vs_baseline": 0.6628, "window_forwards_oracle": 128, "window_forwards_wrong": 128, "accept_rate_oracle": 1.0, "accept_rate_wrong": 0.0, "equivalence_match_arms": 4, "tally_parity_batched_vs_sequential": true },
+    { "threads": 4, "draft_window": 2, "baseline_med_tok_s": 66.561, "sequential_oracle_med_tok_s": 73.031, "batched_oracle_med_tok_s": 78.353, "batched_wrong_med_tok_s": 41.501, "oracle_vs_baseline": 1.1772, "oracle_vs_sequential": 1.0729, "wrong_vs_baseline": 0.6235, "window_forwards_oracle": 64, "window_forwards_wrong": 128, "accept_rate_oracle": 1.0, "accept_rate_wrong": 0.0, "equivalence_match_arms": 4, "tally_parity_batched_vs_sequential": true },
+    { "threads": 4, "draft_window": 4, "baseline_med_tok_s": 72.327, "sequential_oracle_med_tok_s": 78.938, "batched_oracle_med_tok_s": 109.389, "batched_wrong_med_tok_s": 28.253, "oracle_vs_baseline": 1.5124, "oracle_vs_sequential": 1.3858, "wrong_vs_baseline": 0.3906, "window_forwards_oracle": 32, "window_forwards_wrong": 128, "accept_rate_oracle": 1.0, "accept_rate_wrong": 0.0, "equivalence_match_arms": 4, "tally_parity_batched_vs_sequential": true },
+    { "threads": 4, "draft_window": 8, "baseline_med_tok_s": 75.327, "sequential_oracle_med_tok_s": 74.04, "batched_oracle_med_tok_s": 156.59, "batched_wrong_med_tok_s": 20.978, "oracle_vs_baseline": 2.0788, "oracle_vs_sequential": 2.1149, "wrong_vs_baseline": 0.2785, "window_forwards_oracle": 16, "window_forwards_wrong": 128, "accept_rate_oracle": 1.0, "accept_rate_wrong": 0.0, "equivalence_match_arms": 4, "tally_parity_batched_vs_sequential": true },
+    { "threads": 8, "draft_window": 1, "baseline_med_tok_s": 63.013, "sequential_oracle_med_tok_s": 63.908, "batched_oracle_med_tok_s": 37.874, "batched_wrong_med_tok_s": 38.972, "oracle_vs_baseline": 0.601, "oracle_vs_sequential": 0.5926, "wrong_vs_baseline": 0.6185, "window_forwards_oracle": 128, "window_forwards_wrong": 128, "accept_rate_oracle": 1.0, "accept_rate_wrong": 0.0, "equivalence_match_arms": 4, "tally_parity_batched_vs_sequential": true },
+    { "threads": 8, "draft_window": 2, "baseline_med_tok_s": 62.873, "sequential_oracle_med_tok_s": 65.931, "batched_oracle_med_tok_s": 69.306, "batched_wrong_med_tok_s": 34.546, "oracle_vs_baseline": 1.1023, "oracle_vs_sequential": 1.0512, "wrong_vs_baseline": 0.5494, "window_forwards_oracle": 64, "window_forwards_wrong": 128, "accept_rate_oracle": 1.0, "accept_rate_wrong": 0.0, "equivalence_match_arms": 4, "tally_parity_batched_vs_sequential": true },
+    { "threads": 8, "draft_window": 4, "baseline_med_tok_s": 59.617, "sequential_oracle_med_tok_s": 62.035, "batched_oracle_med_tok_s": 103.406, "batched_wrong_med_tok_s": 29.9, "oracle_vs_baseline": 1.7345, "oracle_vs_sequential": 1.6669, "wrong_vs_baseline": 0.5015, "window_forwards_oracle": 32, "window_forwards_wrong": 128, "accept_rate_oracle": 1.0, "accept_rate_wrong": 0.0, "equivalence_match_arms": 4, "tally_parity_batched_vs_sequential": true },
+    { "threads": 8, "draft_window": 8, "baseline_med_tok_s": 59.543, "sequential_oracle_med_tok_s": 58.786, "batched_oracle_med_tok_s": 158.707, "batched_wrong_med_tok_s": 20.081, "oracle_vs_baseline": 2.6654, "oracle_vs_sequential": 2.6997, "wrong_vs_baseline": 0.3373, "window_forwards_oracle": 16, "window_forwards_wrong": 128, "accept_rate_oracle": 1.0, "accept_rate_wrong": 0.0, "equivalence_match_arms": 4, "tally_parity_batched_vs_sequential": true },
+    { "threads": 1, "draft_window": 4, "baseline_med_tok_s": 30.732, "sequential_oracle_med_tok_s": 31.851, "batched_oracle_med_tok_s": 48.073, "batched_wrong_med_tok_s": 13.059, "oracle_vs_baseline": 1.5643, "oracle_vs_sequential": 1.5093, "wrong_vs_baseline": 0.4249, "window_forwards_oracle": 32, "window_forwards_wrong": 128, "accept_rate_oracle": 1.0, "accept_rate_wrong": 0.0, "equivalence_match_arms": 4, "tally_parity_batched_vs_sequential": true },
+    { "threads": 1, "draft_window": 8, "baseline_med_tok_s": 34.164, "sequential_oracle_med_tok_s": 33.715, "batched_oracle_med_tok_s": 53.134, "batched_wrong_med_tok_s": 8.864, "oracle_vs_baseline": 1.5553, "oracle_vs_sequential": 1.576, "wrong_vs_baseline": 0.2595, "window_forwards_oracle": 16, "window_forwards_wrong": 128, "accept_rate_oracle": 1.0, "accept_rate_wrong": 0.0, "equivalence_match_arms": 4, "tally_parity_batched_vs_sequential": true }
+  ],
+  "gates": {
+    "debug_build_warnings_errors": [0, 0],
+    "release_new_mtp_class": { "filter": "FullyQualifiedName~MtpBatchedVerifyTests", "passed": 10, "failed": 0 },
+    "category_mtp": { "filter": "Category=Mtp", "passed": 22, "failed": 0 },
+    "parity_unchanged": { "filter": "Category=Parity", "passed": 154, "failed": 0 },
+    "non_cuda_targeted": { "filter": "Category=Prefill|Engine|Kv|Attention|Kernel|Serve|Mtp&Category!=Cuda", "passed": 1050, "failed": 0 }
+  },
+  "verdict": "measured improvement under sustained acceptance (window >= 2 proposals), landed unpromoted: no config key, no route or default change; seam reachable only through host-supplied drafting assemblies in bench/test code. One-proposal windows and rejected-everything postures are slower than stepping by design."
+}

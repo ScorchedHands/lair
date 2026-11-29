@@ -9,12 +9,11 @@ using Lair.Sampling.Drafting;
 
 namespace Lair.Bench;
 
-// CPU speculative-draft measurement seam on a pinned small fixture: the same TransformerModel decode forwards that serve today,
-// driven through SpeculativeDecoder with scripted draft heads, put against an undrafted greedy baseline of identical sampling
-// posture. Arms report median/min/max tok/s per window, accept-rate tallies, and drafted-vs-baseline token equality; nothing
-// here loads a flagship artifact or claims a speedup the engine cannot yet express: verification through this seam is one verify
-// forward per authoritative token (accept-prefix), so multipliers measure drafting overhead against an equivalent undrafted run
-// until single-forward batched verification over unaccepted windows exists in the engine.
+// CPU speculative-draft measurement seam on a pinned small fixture: the same TransformerModel decode forwards that serve today, driven through
+// SpeculativeDecoder (one verify forward per consulted token) and BatchedDraftVerifier (one bounded window forward per boundary) with scripted draft heads,
+// put against an undrafted greedy baseline of identical sampling posture. Arms report median/min/max tok/s per window, accept-rate tallies, window-forward
+// counts, and drafted-vs-baseline token equality; nothing here loads a flagship artifact or claims a speedup the engine cannot yet express: each arm advances
+// one continuous drafted run whose generation ceiling spans its warm-up and timed windows, so measured boundaries are ordinary boundaries of one sequence.
 internal static class MtpDraftBench
 {
     private const string DefaultModelRelativePath = "models/SmolLM-135M-Instruct-F16.gguf";
@@ -58,7 +57,7 @@ internal static class MtpDraftBench
         ModelPlan geometry = ModelPlans.Resolve(gguf);
 
         int blockTokens = 8; // the granularity every pool in this bench uses for its sequences
-        int capacityBlocks = (context + (windows + 2) * decodeTokens + draftWindow) / blockTokens + 4;
+        int capacityBlocks = (context + (windows + 2) * decodeTokens + draftWindow) / blockTokens + 12; // the wider drafted arms plus one boundary's scratch sequence (adopted prefix references share blocks, private rows need their own)
 
         using CpuBackend backend = new(threads: threads, allowAvx2: true);
         using TransformerModel model = TransformerModel.Open(gguf, backend, maxContextTokens: context + (windows + 1) * decodeTokens + draftWindow + blockTokens);
@@ -68,14 +67,18 @@ internal static class MtpDraftBench
             $"  arch={geometry.Architecture} layers={geometry.LayerCount} hidden={geometry.HiddenSize} vocab={geometry.VocabSize} " +
             $"context={context} decode={decodeTokens} windows={windows} draftWindow={draftWindow} blockTokens={blockTokens} poolBlocks={capacityBlocks}");
 
-        Console.WriteLine("  posture: verify forwards are one ordinary decode step per authoritative token (accept-prefix); multipliers below therefore document drafting overhead against an equivalent undrafted run, not a batched-verification speedup claim.");
+        Console.WriteLine("  posture: arms cover both verify postures this build exposes — 'draftedOracle'/'draftedWrong' advance one ordinary decode step per consulted position (accept-prefix), and 'batchedOracle'/'batchedWrong' verify each boundary with one bounded window forward against scratch storage that shares the drafted sequence's committed blocks read-only.");
+        Console.WriteLine(
+            $"  posture: batched windows carry at most {model.MaxDraftVerifyRows} rows in one sub-batch on this engine; a draft window of {draftWindow} runs as {(draftWindow == 1 ? "a single-row" : $"{draftWindow}-row")} window, and every speculative row verification did not consume stays out of the served sequence.");
 
         int[] prompt = [.. Enumerable.Repeat(7, 16)]; // fixed in-vocabulary ids; the bench measures decode cost, not tokenizer behavior
         SamplingParams greedy = new() { Temperature = 0f };
 
         using BlockPool pool = new(blockTokens, geometry.LayerCount, geometry.KvHeadCount, geometry.HeadDim, capacityBlocks, backend);
 
-        // Reference continuation for the scripted heads comes from one untimed undrafted pass with identical sampling posture.
+        // Reference continuation for the scripted heads comes from one untimed undrafted pass with identical sampling posture, long enough that an oracle
+        // head keeps replaying real continuation tokens across every warm-up and timed window of the arms rather than falling silent past its end.
+        int referenceTokens = 1 + (windows + 1) * decodeTokens;
         List<int> reference = [];
         {
             using IKvSequence kv = pool.NewSequence();
@@ -84,7 +87,7 @@ internal static class MtpDraftBench
             int first = sampler.Sample(model.LastLogits());
             reference.Add(first);
             int pending = first;
-            while (reference.Count < decodeTokens)
+            while (reference.Count < referenceTokens)
             {
                 pending = sampler.Sample(model.DecodeNext(pending, kv));
                 reference.Add(pending);
@@ -99,7 +102,12 @@ internal static class MtpDraftBench
         (double MedianTokPerSec, MtpTallySnapshot Stats, bool StreamMatch) oracleRun = RunDraftedArm("draftedOracle", model, pool, prompt, greedy, reference, draftWindow, oracle: true, decodeTokens, windows);
         (double MedianTokPerSec, MtpTallySnapshot Stats, bool StreamMatch) wrongRun = RunDraftedArm("draftedWrong", model, pool, prompt, greedy, reference, draftWindow, oracle: false, decodeTokens, windows);
 
-        anyFailure |= !oracleRun.StreamMatch || !wrongRun.StreamMatch; // equivalence failures are surfaced by the run's exit code as well as in its per-arm lines
+        (double MedianTokPerSec, MtpTallySnapshot Stats, bool StreamMatch, long WindowForwards) batchedOracleRun =
+            RunBatchedDraftArm("batchedOracle", model, pool, prompt, greedy, reference, draftWindow, oracle: true, decodeTokens, windows);
+        (double MedianTokPerSec, MtpTallySnapshot Stats, bool StreamMatch, long WindowForwards) batchedWrongRun =
+            RunBatchedDraftArm("batchedWrong", model, pool, prompt, greedy, reference, draftWindow, oracle: false, decodeTokens, windows);
+
+        anyFailure |= !oracleRun.StreamMatch || !wrongRun.StreamMatch || !batchedOracleRun.StreamMatch || !batchedWrongRun.StreamMatch; // equivalence failures are surfaced by the run's exit code as well as in its per-arm lines
         Console.WriteLine();
         Console.WriteLine($"  baseline median={Fmt(baselineMedian)} tok/s");
         Console.WriteLine(
@@ -109,14 +117,114 @@ internal static class MtpDraftBench
             $"  draftedWrong median={Fmt(wrongRun.MedianTokPerSec)} tok/s multiplierVsBaseline={Ratio(wrongRun.MedianTokPerSec, baselineMedian)} " +
             $"acceptRate={wrongRun.Stats.AcceptRate:F4} proposed={wrongRun.Stats.DraftsProposed} accepted={wrongRun.Stats.DraftTokensAccepted} rejected={wrongRun.Stats.DraftsRejected}");
 
+        Console.WriteLine(
+            $"  batchedOracle median={Fmt(batchedOracleRun.MedianTokPerSec)} tok/s multiplierVsBaseline={Ratio(batchedOracleRun.MedianTokPerSec, baselineMedian)} " +
+            $"multiplierVsSequentialArm={Ratio(batchedOracleRun.MedianTokPerSec, oracleRun.MedianTokPerSec)} windowForwards={batchedOracleRun.WindowForwards} stepsAdvanced={batchedOracleRun.Stats.StepsAdvanced} " +
+            $"acceptRate={batchedOracleRun.Stats.AcceptRate:F4} proposed={batchedOracleRun.Stats.DraftsProposed} accepted={batchedOracleRun.Stats.DraftTokensAccepted} rejected={batchedOracleRun.Stats.DraftsRejected}");
+        Console.WriteLine(
+            $"  batchedWrong median={Fmt(batchedWrongRun.MedianTokPerSec)} tok/s multiplierVsBaseline={Ratio(batchedWrongRun.MedianTokPerSec, baselineMedian)} " +
+            $"multiplierVsSequentialArm={Ratio(batchedWrongRun.MedianTokPerSec, wrongRun.MedianTokPerSec)} windowForwards={batchedWrongRun.WindowForwards} stepsAdvanced={batchedWrongRun.Stats.StepsAdvanced} " +
+            $"acceptRate={batchedWrongRun.Stats.AcceptRate:F4} proposed={batchedWrongRun.Stats.DraftsProposed} accepted={batchedWrongRun.Stats.DraftTokensAccepted} rejected={batchedWrongRun.Stats.DraftsRejected}");
 
-        Console.WriteLine("  equivalence: drafted token streams are compared against the reference continuation per window; a mismatch prints and fails the run.");
+        Console.WriteLine(
+            $"  tally parity: batchedOracle tallies match sequential arm = {SameTallies(batchedOracleRun.Stats, oracleRun.Stats)}; " +
+            $"batchedWrong tallies match sequential arm = {SameTallies(batchedWrongRun.Stats, wrongRun.Stats)}");
+
+        Console.WriteLine("  equivalence: drafted token streams are compared against the reference continuation per window on both verify postures; a mismatch prints and fails the run.");
         if (anyFailure)
         {
             return 1;
         }
 
         return 0;
+    }
+
+    private static bool SameTallies(MtpTallySnapshot batched, MtpTallySnapshot sequential) =>
+        batched.StepsAdvanced == sequential.StepsAdvanced &&
+        batched.DraftsProposed == sequential.DraftsProposed &&
+        batched.DraftTokensAccepted == sequential.DraftTokensAccepted &&
+        batched.DraftsRejected == sequential.DraftsRejected &&
+        batched.MismatchedSteps == sequential.MismatchedSteps &&
+        batched.FullyAcceptedSteps == sequential.FullyAcceptedSteps &&
+        batched.NoProposalSteps == sequential.NoProposalSteps;
+
+    // Batched-verify arm: the same scripted heads and sampling posture, but each boundary is verified by one bounded window forward against scratch storage
+    // (BatchedDraftVerifier) instead of one decode step per consulted position. Timing shape mirrors the sequential arms exactly — untimed warm advance,
+    // then timed windows advancing decodeTokens generated tokens each over the live drafted sequence.
+    private static (double MedianTokPerSec, MtpTallySnapshot Stats, bool StreamMatch, long WindowForwards) RunBatchedDraftArm(
+        string armName,
+        TransformerModel model,
+        BlockPool pool,
+        int[] prompt,
+        SamplingParams sampling,
+        IReadOnlyList<int> reference,
+        int draftWindow,
+        bool oracle,
+        int decodeTokens,
+        int windows)
+    {
+        IDraftHead head = oracle ? OracleHead(reference, prompt.Length, draftWindow) : WrongHead(reference, draftWindow);
+
+        using IKvSequence kv = pool.NewSequence();
+        BatchedDraftVerifier verifier = new(sampling, head, model, pool); // the arm's own sampling authority, same posture as the baseline sampler
+
+        _ = model.Prefill(prompt, kv);
+        int? firstFromLogits = verifier.StartFromLogits(model.LastLogits(), prompt, SentinelEos) ?? throw new InvalidOperationException("mtp: reference continuation must not end at a stop token");
+        bool streamMatch = firstFromLogits == reference[0]; // the drafted run's generated stream starts with its sampled first token and is compared position-by-position against the undrafted reference
+        if (!streamMatch)
+        {
+            Console.WriteLine($"  {armName}: FAIL first-token drift drafted={firstFromLogits} baseline={reference[0]}");
+        }
+
+        // One continuous drafted run across warm-up and timed windows: a single generation ceiling spans the whole arm, so no window boundary ever finishes
+        // the sequence mid-run — milestones select where each measured window's boundaries end.
+        int runCeiling = 1 + (windows + 1) * decodeTokens;
+
+        bool armFinished = AdvanceBatchedWindow(verifier, kv, prompt, runCeiling, untilGenerated: 1 + decodeTokens); // warm-up advance outside timing
+
+        List<double> perWindow = [];
+        for (int w = 0; w < windows && !armFinished; w++)
+        {
+            int beforeGenerated = verifier.Generated.Count;
+            Stopwatch clock = Stopwatch.StartNew();
+            armFinished |= AdvanceBatchedWindow(verifier, kv, prompt, runCeiling, untilGenerated: 1 + (w + 2) * decodeTokens); // timed window over the live drafted sequence
+            clock.Stop();
+
+            int emitted = verifier.Generated.Count - beforeGenerated;
+            double tokPerSec = emitted * 1_000_000.0 / Math.Max(1, clock.ElapsedTicks * 1_000_000 / Stopwatch.Frequency);
+            perWindow.Add(tokPerSec);
+
+            for (int i = beforeGenerated; i < verifier.Generated.Count && i < reference.Count; i++)
+            {
+                if (verifier.Generated[i] != reference[i])
+                {
+                    Console.WriteLine($"  {armName}: FAIL stream drift at position {i} drafted={verifier.Generated[i]} baseline={reference[i]}");
+                    streamMatch = false;
+                }
+            }
+        }
+
+        MtpTallySnapshot stats = verifier.Tallies.Snapshot();
+        Console.WriteLine(
+            $"  {armName} windows=[{string.Join(',', perWindow.Select(v => Fmt(v)))}] median={Fmt(Median(perWindow))} min={Fmt(perWindow.Min())} max={Fmt(perWindow.Max())} " +
+            $"windowForwards={verifier.WindowForwards} stepsAdvanced={stats.StepsAdvanced} fullyAcceptedSteps={stats.FullyAcceptedSteps} mismatchedSteps={stats.MismatchedSteps} noProposalSteps={stats.NoProposalSteps} equivalence={(streamMatch ? "match" : "MISMATCH")}");
+
+        return (Median(perWindow), stats, streamMatch, verifier.WindowForwards);
+    }
+
+    // Advances the batched drafted run to `untilGenerated` generated tokens across whole boundaries under a ceiling that spans the arm's entire run, so no boundary ever ends the sequence mid-arm; returns true when the sequence finished on its own.
+    private static bool AdvanceBatchedWindow(BatchedDraftVerifier verifier, IKvSequence kv, int[] prompt, int runCeiling, int untilGenerated)
+    {
+        while (verifier.Generated.Count < untilGenerated)
+        {
+            DraftedAdvance step = verifier.Advance(kv, prompt, generationTokenCeiling: runCeiling, eosId: SentinelEos);
+            if (step.Finished is not null)
+            {
+                return true; // a finished sequence stops the arm's advance just as it would stop a served run
+            }
+        }
+
+        return false;
     }
 
     // Undrafted greedy arm: prefill once as setup outside timing, an untimed warm advance on the live sequence, then timed windows advancing decodeTokens each.
@@ -181,15 +289,16 @@ internal static class MtpDraftBench
             Console.WriteLine($"  {armName}: FAIL first-token drift drafted={firstFromLogits} baseline={reference[0]}");
         }
 
-        AdvanceDrafted(model, kv, decoder, prompt, decodeTokens); // warm-up advance outside timing
+        int runCeiling = 1 + (windows + 1) * decodeTokens; // the same continuous-run posture as the batched arms: warm-up and timed windows share one generation ceiling, so no window boundary finishes the sequence mid-arm
+
+        bool armFinished = AdvanceDraftedWindow(model, kv, decoder, prompt, runCeiling, untilGenerated: 1 + decodeTokens); // warm-up advance outside timing
 
         List<double> perWindow = [];
-
-        for (int w = 0; w < windows; w++)
+        for (int w = 0; w < windows && !armFinished; w++)
         {
             int beforeGenerated = decoder.Generated.Count;
             Stopwatch clock = Stopwatch.StartNew();
-            AdvanceDrafted(model, kv, decoder, prompt, decodeTokens); // timed window over the live drafted sequence
+            armFinished |= AdvanceDraftedWindow(model, kv, decoder, prompt, runCeiling, untilGenerated: 1 + (w + 2) * decodeTokens); // timed window over the live drafted sequence
             clock.Stop();
 
             int emitted = decoder.Generated.Count - beforeGenerated;
@@ -214,18 +323,19 @@ internal static class MtpDraftBench
         return (Median(perWindow), stats, streamMatch);
     }
 
-    // Advances the drafted run by exactly `tokens` generated tokens across whole boundaries, each boundary consulting its clamped window.
-    private static void AdvanceDrafted(TransformerModel model, IKvSequence kv, SpeculativeDecoder decoder, int[] prompt, int tokens)
+    // Advances the drafted run to `untilGenerated` generated tokens across whole boundaries under a ceiling that spans the arm's entire run, so no boundary ever ends the sequence mid-arm; returns true when the sequence finished on its own.
+    private static bool AdvanceDraftedWindow(TransformerModel model, IKvSequence kv, SpeculativeDecoder decoder, int[] prompt, int runCeiling, int untilGenerated)
     {
-        int targetGenerated = decoder.Generated.Count + tokens; // a fixed ceiling for the whole advance: boundaries stop at it exactly as a served run's budget would
-        while (decoder.Generated.Count < targetGenerated)
+        while (decoder.Generated.Count < untilGenerated)
         {
-            DraftedAdvance step = decoder.Advance((token, seq) => model.DecodeNext(token, seq), kv, prompt, generationTokenCeiling: targetGenerated, eosId: SentinelEos);
+            DraftedAdvance step = decoder.Advance((token, seq) => model.DecodeNext(token, seq), kv, prompt, generationTokenCeiling: runCeiling, eosId: SentinelEos);
             if (step.Finished is not null)
             {
-                return; // a finished sequence stops the arm's advance just as it would stop a served run
+                return true; // a finished sequence stops the arm's advance just as it would stop a served run
             }
         }
+
+        return false;
     }
 
     private static ScriptedDraftHead OracleHead(IReadOnlyList<int> reference, int promptLen, int window) => new(window, ctx =>

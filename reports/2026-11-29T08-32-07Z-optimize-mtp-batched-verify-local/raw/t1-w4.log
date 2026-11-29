@@ -1,0 +1,18 @@
+mtp file=C:\source\gitlab.scorchedhands.com\personal\LAIR\models/SmolLM-135M-Instruct-F16.gguf bytes=270885792 threads=1
+  arch=llama layers=30 hidden=576 vocab=49152 context=256 decode=32 windows=3 draftWindow=4 blockTokens=8 poolBlocks=64
+  posture: arms cover both verify postures this build exposes — 'draftedOracle'/'draftedWrong' advance one ordinary decode step per consulted position (accept-prefix), and 'batchedOracle'/'batchedWrong' verify each boundary with one bounded window forward against scratch storage that shares the drafted sequence's committed blocks read-only.
+  posture: batched windows carry at most 32 rows in one sub-batch on this engine; a draft window of 4 runs as 4-row window, and every speculative row verification did not consume stays out of the served sequence.
+  reference: undrafted greedy continuation length=129 head5=[520,9531,198,504,1836]
+  baseline windows=[30.861,30.732,30.615] median=30.732 min=30.615 max=30.861
+  draftedOracle windows=[30.706,33.109,31.851] median=31.851 min=30.706 max=33.109 stepsAdvanced=32 fullyAcceptedSteps=32 mismatchedSteps=0 noProposalSteps=0 equivalence=match
+  draftedWrong windows=[30.806,30.079,30.791] median=30.791 min=30.079 max=30.806 stepsAdvanced=128 fullyAcceptedSteps=0 mismatchedSteps=128 noProposalSteps=0 equivalence=match
+  batchedOracle windows=[48.073,51.684,44.238] median=48.073 min=44.238 max=51.684 windowForwards=32 stepsAdvanced=32 fullyAcceptedSteps=32 mismatchedSteps=0 noProposalSteps=0 equivalence=match
+  batchedWrong windows=[13.106,13.059,13.043] median=13.059 min=13.043 max=13.106 windowForwards=128 stepsAdvanced=128 fullyAcceptedSteps=0 mismatchedSteps=128 noProposalSteps=0 equivalence=match
+
+  baseline median=30.732 tok/s
+  draftedOracle median=31.851 tok/s multiplierVsBaseline=1.0364 acceptRate=1.0000 proposed=128 accepted=128 rejected=0
+  draftedWrong median=30.791 tok/s multiplierVsBaseline=1.0019 acceptRate=0.0000 proposed=128 accepted=0 rejected=128
+  batchedOracle median=48.073 tok/s multiplierVsBaseline=1.5643 multiplierVsSequentialArm=1.5093 windowForwards=32 stepsAdvanced=32 acceptRate=1.0000 proposed=128 accepted=128 rejected=0
+  batchedWrong median=13.059 tok/s multiplierVsBaseline=0.4249 multiplierVsSequentialArm=0.4241 windowForwards=128 stepsAdvanced=128 acceptRate=0.0000 proposed=128 accepted=0 rejected=128
+  tally parity: batchedOracle tallies match sequential arm = True; batchedWrong tallies match sequential arm = True
+  equivalence: drafted token streams are compared against the reference continuation per window on both verify postures; a mismatch prints and fails the run.
