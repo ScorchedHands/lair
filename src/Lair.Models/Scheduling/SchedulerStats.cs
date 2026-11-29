@@ -39,11 +39,31 @@ public sealed class SchedulerStats
     /// <summary>Widest prefill sub-batch this scheduler has ever handed the engine, sampled at each issued chunk — never past what that engine's row window allows, a declared prefill-buffer ceiling included.</summary>
     public int PeakPrefillSubBatchRows;
 
-    /// <summary>Tokens advanced by decode steps — every generated token except a final eos, so it matches outcomes' completion counts.</summary>
+    /// <summary>Tokens advanced by decode steps — every generated token except a final eos, so it matches outcomes' completion counts. Includes the authoritative tokens each drafted lane emitted at its boundaries (see <see cref="DraftedDecodeSteps"/>), which is what keeps this counter equal to the sum of finished sequences' completions whether a sequence stepped merged, alone, or drafted.</summary>
     public long DecodeTokensAdvanced;
 
     /// <summary>Prompt tokens sampled out of prefill logits but never forwarded: the first generated token of each sequence that prefilled to completion and did not end on eos there.</summary>
     public long PrefillSampledTokens;
+
+    // Drafted-lane tallies, folded in from the same per-boundary draft/verify outcome a drafted run reports (DraftStepOutcome), so these counters say
+    // exactly what this scheduler's drafted sequences proposed and accepted. They stay here: nothing publishes them onto the monitor stream or any other
+    // served surface, and every one of them reads zero for a scheduler nobody handed a draft head to — which is what makes an ordinary run's stats
+    // indistinguishable from before drafted lanes existed.
+
+    /// <summary>Decode boundaries advanced through host-supplied drafted lanes — the counterpart, across this scheduler's drafted streams, of each run's own steps-advanced tally.</summary>
+    public long DraftedDecodeSteps;
+
+    /// <summary>Draft tokens proposed across every drafted boundary: the accept-rate denominator, matching what each run's head consulted.</summary>
+    public long DraftsProposed;
+
+    /// <summary>Proposals that matched the target's own sample at their position — accepted drafts whose fed forwards wrote the sequence's KV.</summary>
+    public long DraftsAccepted;
+
+    /// <summary>Proposals consulted and never accepted: rejected at each boundary's first mismatch, including every later position of that window that was never fed to the model.</summary>
+    public long DraftsRejected;
+
+    /// <summary>Drafted boundaries where a proposal mismatched before its whole window was consumed — one per run whose acceptance stopped short.</summary>
+    public long DraftMismatchedSteps;
 
     /// <summary>Tokens produced by sequences that ended in a failed step (batch or context faults).</summary>
     public long FailedSequenceTokens;

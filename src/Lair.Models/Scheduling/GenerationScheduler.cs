@@ -5,6 +5,7 @@ using Lair.Kv;
 using Lair.Models;
 using Lair.Models.Engine;
 using Lair.Sampling;
+using Lair.Sampling.Drafting;
 
 namespace Lair.Models.Scheduling;
 
@@ -142,6 +143,22 @@ public sealed class GenerationScheduler : IDisposable
     private readonly List<RequestPipeline> _candidatePipelines = [];
     private readonly Dictionary<long, int> _candidateIndex = new();
 
+    // Host-supplied drafted lanes gathered at this boundary and advanced on it one forward at a time, in ascending pipeline id order — never as part
+    // of a merged window. Cleared (never reallocated) per boundary like the candidate lists beside it, and empty for every scheduler no caller handed a
+    // draft head, which is why ordinary composition runs exactly as before this lane existed.
+    private readonly List<RequestPipeline> _draftLanes = [];
+
+    // Boundaries this step's drafted lanes were kept from advancing because their window's worst-case appends did not fit the boundary's remaining
+    // block headroom — a deferral, never an admission refusal or a sequence failure: each such lane composes again at a later boundary. Written on the
+    // scheduler thread under the gate; observers read it as a volatile long below.
+    private long _deferredDraftLanes;
+
+    // Scratch for the current boundary's drafted-lane deferral reasons, swapped out as one immutable snapshot when a boundary deferred anything so an
+    // observer never reads a half-written list. Empty lists are shared: nothing is allocated on a boundary that deferred nothing.
+    private readonly List<string> _draftLaneDeferralScratch = [];
+    private static readonly IReadOnlyList<string> NoDraftLaneDeferrals = [];
+    private IReadOnlyList<string> _draftLaneDeferralsView = NoDraftLaneDeferrals;
+
     // Step-boundary engine counters, written only on the scheduler thread while the gate is held and read as
     // volatile longs by observers — collection costs a handful of increments per step, never per token.
     private readonly Stopwatch _stepClock = new();
@@ -235,6 +252,12 @@ public sealed class GenerationScheduler : IDisposable
     /// <summary>The refusals from the most recent boundary that kept any candidate out of a merged step, each naming the cap or quota that blocked it. Internal composition diagnostics: they report what bound a step and never turn into an admission refusal.</summary>
     internal IReadOnlyList<DeferredStepCandidate> LastCompositionRefusals => _composition.MostRecentRefusals;
 
+    /// <summary>Drafted-lane boundaries this scheduler deferred because their window's worst-case appends did not fit the boundary's remaining block headroom. Each such lane advanced at another boundary, so this counts deferrals — never refused submissions or failed sequences.</summary>
+    internal long DeferredDraftLaneBoundaries => Volatile.Read(ref _deferredDraftLanes);
+
+    /// <summary>Why the most recent boundary deferred a drafted lane: how many forwards its window could reach, how many new blocks that would cross, and what headroom remained. Published as one immutable snapshot per boundary; internal drafting diagnostics that never turn into an admission refusal.</summary>
+    internal IReadOnlyList<string> LastDraftLaneDeferrals => Volatile.Read(ref _draftLaneDeferralsView);
+
     /// <summary>The route position merged decode steps compose on for this model: the last segment of its resolved execution path.</summary>
     internal int SteppingSegmentIndex => _steppingSegment;
 
@@ -276,7 +299,32 @@ public sealed class GenerationScheduler : IDisposable
     /// </summary>
     /// <exception cref="SchedulerConcurrencyFullException">Every slot of this scheduler's concurrency cap is held by already-admitted sequences; the refusal names the model and its quota.</exception>
     /// <exception cref="SchedulerFullException">The prompt plus the token budget needs more blocks than the pool currently has free, even after cache eviction.</exception>
-    public PipelineHandle Submit(ScheduledRequest request, CancellationToken ct)
+    public PipelineHandle Submit(ScheduledRequest request, CancellationToken ct) => Admit(request, ct, draftLane: null);
+
+    /// <summary>
+    /// Admits one request as a host-supplied drafted lane. This is the only way a sequence drafts in this build: the caller supplies the
+    /// proposal head and its verify posture per submission through an internal seam, so no config key, served-model posture, or route hands a
+    /// scheduler a draft head — every ordinary <see cref="Submit"/> lands on the undrafted path unchanged. The lane is fixed for this pipeline's
+    /// whole run. Three postures are refused here, before any admission slot is taken and with nothing reserved or tallied: batched window
+    /// verification (its scratch blocks sit outside this scheduler's lifetime reservations and per-boundary append arithmetic), logprob capture
+    /// (<see cref="RequestPipeline.SampleFrom"/> and its logprob entries) come from this control plane's own sampling step, which a drafted run replaces
+    /// rather than augments — silently dropping them is not an option either), and a lane with no head. A drafted pipeline advances its own
+    /// boundaries one forward at a time instead of riding merged windows; see <see cref="AdvanceDraftedLanes"/>.
+    /// </summary>
+    /// <exception cref="SchedulerDraftingRefusalException">The posture asked for is not one this scheduler carries — the reason names what blocked it and nothing about the submission was admitted.</exception>
+    internal PipelineHandle SubmitDrafted(ScheduledRequest request, DraftLane lane, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(lane);
+
+        if (lane.Head is null)
+        {
+            throw new SchedulerDraftingRefusalException(DraftLane.RefusalReason(lane, _modelName), _modelName);
+        }
+
+        return Admit(request, ct, lane);
+    }
+
+    private PipelineHandle Admit(ScheduledRequest request, CancellationToken ct, DraftLane? draftLane)
     {
         ArgumentNullException.ThrowIfNull(request);
         ObjectDisposedException.ThrowIf(_disposed, typeof(GenerationScheduler));
@@ -304,6 +352,51 @@ public sealed class GenerationScheduler : IDisposable
         if (generationCeiling <= 0)
         {
             throw new ArgumentOutOfRangeException(nameof(request), $"the resolved token budget must produce a generation ceiling greater than zero, got {generationCeiling}.");
+        }
+
+        // A drafted submission is decided here — before this method takes an admission slot or opens any pool window — so a posture this scheduler
+        // does not carry fails the submission outright and leaves no slot, no reservation, no tally, and no sequence state behind, exactly as a
+        // refused capacity check does. Batched window verification is one of them: verifying a whole window in one forward spends transient scratch
+        // blocks that sit outside this scheduler's lifetime reservations and its per-boundary append arithmetic, so the lane is refused rather than
+        // approximated with extra sequential forwards. Logprob capture is the other: those per-token entries are produced by this control plane's own
+        // sampling step (<see cref="RequestPipeline.SampleFrom"/>), while a drafted run owns every draw of its stream — running drafting anyway would
+        // silently lose captures the request asked for, and feeding logprobs into the drafting seam is not what this build does.
+        if (draftLane is not null)
+        {
+            string subject = _modelName is null ? "this scheduler" : $"model '{_modelName}'";
+
+            if (draftLane.AsksBatchedVerify)
+            {
+                throw new SchedulerDraftingRefusalException(DraftLane.RefusalReason(draftLane, _modelName), _modelName);
+            }
+
+            if (request.LogProbTopN is not null)
+            {
+                throw new SchedulerDraftingRefusalException(
+                    $"{subject} refuses logprob capture on a drafted lane: LogProbTopN was set to {request.LogProbTopN.Value}, and those captures " +
+                    "come from this control plane's own per-row sampling step, which the drafted run replaces rather than augments. Submit the " +
+                    "sequence undrafted for its logprob entries, or without logprob capture to draft it.",
+                    _modelName);
+            }
+
+            DraftHeadDecision eligibility = MtpDraftPolicy.Resolve(_modelName ?? "engine", hasNativeDraftTensors: false, configuredHead: draftLane.Head);
+            if (eligibility.Refused)
+            {
+                throw new SchedulerDraftingRefusalException(eligibility.Reason, _modelName);
+            }
+
+            // A drafted boundary decides its whole window before its first forward runs, so a sequence whose generation ceiling outruns this model's
+            // context limit would have the run trip mid-boundary — with accepted tokens already emitted and no way to unwind them. Undrafted sequences
+            // reach that posture one legal token at a time and fail cleanly at the boundary where their position hits the limit; carrying the same
+            // shape here means deciding it up front instead of inventing partial-window semantics, so drafting is refused for such a sequence by name.
+            if (request.PromptTokens.Length + generationCeiling > _model.MaxContextTokens)
+            {
+                throw new SchedulerDraftingRefusalException(
+                    $"{subject} cannot draft this sequence: its prompt of {request.PromptTokens.Length} tokens plus a generation ceiling of " +
+                    $"{generationCeiling} would pass this model's max context of {_model.MaxContextTokens}, and a drafted boundary decides its whole " +
+                    "window before its first forward. Submit it undrafted, or lower max_tokens.",
+                    _modelName);
+            }
         }
 
         int needed = BlocksNeeded(request.PromptTokens.Length, generationCeiling);
@@ -382,7 +475,9 @@ public sealed class GenerationScheduler : IDisposable
             sequence = Interlocked.Increment(ref _nextId);
         }
 
-        RequestPipeline pipeline = new(request, ct, _pool, sequence);
+        RequestPipeline pipeline = draftLane is null
+            ? new RequestPipeline(request, ct, _pool, sequence)
+            : new RequestPipeline(request, ct, _pool, sequence, draftLane, _model.Plan.VocabSize);
         pipeline.HoldsSlot = true; // taken under the gate above and returned exactly once, when this pipeline finishes
 
         // The admission window carries this submission's reserved headroom across its whole run: if a budget shrink
@@ -704,7 +799,9 @@ public sealed class GenerationScheduler : IDisposable
         // context limit are failed before they can be offered, so no forward ever runs one past the tables it has angles for. The window
         // budget uses the pool's current allocation ceiling — under an open admission window that reaches past a hot-shrunk cap to what
         // those admitted pipelines already reserved — sampled after this step's prefill (and any copy-on-write it performed), since those
-        // are the last pool changes visible to window accounting: one snapshot per boundary governs every composition stepped at it.
+        // are the last pool changes visible to window accounting: one snapshot per boundary governs every composition stepped at it, and
+        // covers drafted lanes' own appends below. A pipeline carrying a host-supplied draft head offers itself to no window at all and lands in
+        // this boundary's drafted-lane list instead.
         int blocksLeft = Math.Max(Math.Min(_pool.FreeBlocks, _pool.AllocationCeiling - _pool.UsedBlocks), 0);
 
         // Where one advancing pipeline's blocks actually live: the residency its own block table holds, read from the pool that handed those ids out. A host-only pool answers system memory for every sequence; a device-backed range answers accelerator memory for the ids inside it; and an unstarted sequence is about to take the first id, which sits in the device-backed range whenever a pool declares one. This is what composition consults rather than any declared label.
@@ -713,6 +810,8 @@ public sealed class GenerationScheduler : IDisposable
         _candidates.Clear();
         _candidatePipelines.Clear();
         _candidateIndex.Clear();
+        _draftLanes.Clear();
+        _draftLaneDeferralScratch.Clear();
 
         foreach (RequestPipeline pipeline in _active)
         {
@@ -725,6 +824,16 @@ public sealed class GenerationScheduler : IDisposable
             {
                 Finish(pipeline, FinishReason.Failed, new InvalidOperationException(
                     $"sequence position {pipeline.Kv.Length} exceeds this model's max context of {_model.MaxContextTokens} tokens."));
+                continue;
+            }
+
+            // A pipeline carrying a host-supplied draft head joins no merged window: its boundaries consume forwards one authoritative token at a
+            // time, so there is no batched logits row to hand it and nothing about an unmerged step's row for it be identical to. Keeping it out of the
+            // candidate set — rather than composing it as a window of one — means composition counts exactly what it counted before drafted lanes existed
+            // whenever no head was supplied, while its own run advances below on this thread with its decoder as that sequence's sole sampling authority.
+            if (pipeline.IsDrafted)
+            {
+                _draftLanes.Add(pipeline);
                 continue;
             }
 
@@ -831,10 +940,18 @@ public sealed class GenerationScheduler : IDisposable
             _coScheduler!.CompleteStepSlots(_modelName!, advancedThisStep);
         }
 
+        // Host-supplied drafted lanes advance here, after this boundary's merged windows have run and on the same thread: each live drafted pipeline
+        // advances exactly one whole drafted boundary in ascending id order, through its own decoder with that run's sampler as the sequence's only
+        // sampling authority. A lane whose window cannot cover its appends inside this boundary's remaining headroom is deferred with the shortfall
+        // named — nothing advanced, reserved, or tallied for it at this boundary — and composes again later, which mirrors how a composition deferral
+        // works without consulting admission. Drafted lanes take no part in the device window's grant above: they launch single-sequence forwards of
+        // their own rather than composed windows.
+        int draftedAdvanced = AdvanceDraftedLanes(ref blocksLeft);
+
         // A dedicated lane's chunk joined at this boundary: the prompt window ran beside every decode window above, and its logits are read here — after the join — so nothing samples from a forward still writing. The pipeline that finished prefilling starts decoding now and rides the next boundary's window; a shared-posture step already advanced it inline before composition began.
         JoinLanePrefill(lanePrefill);
 
-        Stats.ActiveDecodingSequences = advancedThisStep;
+        Stats.ActiveDecodingSequences = advancedThisStep + draftedAdvanced;
 
 
         for (int i = _active.Count - 1; i >= 0; i--)
@@ -1011,15 +1128,23 @@ public sealed class GenerationScheduler : IDisposable
         }
 
         // Prefill left the final prompt token's logits: this pipeline transforms and samples them on its own row, exactly as a
-        // solo run does. The token is reported now but forwarded on the next step.
+        // solo run does. A drafted lane reads that same row through its own decoder instead — one sample from the seeded sampler of the run that owns
+        // every later draw of this sequence, over the same history (the prompt), with no forward — so a drafted stream has one sampling authority end to
+        // end rather than this control plane's sampler for token one and something else afterwards. The token is reported now but forwarded on the next
+        // step either way.
         pipeline.StartTransforming();
-        int first = pipeline.SampleFrom(_model.PrefillRouteLogits());
 
-        if (first == pipeline.Request.EosId)
+        int? sampled = pipeline.IsDrafted
+            ? pipeline.Drafter!.StartFromLogits(_model.PrefillRouteLogits(), pipeline.Request.PromptTokens, pipeline.Request.EosId)
+            : pipeline.SampleFrom(_model.PrefillRouteLogits());
+
+        if (sampled is null || sampled.Value == pipeline.Request.EosId)
         {
-            Finish(pipeline, FinishReason.Eos);
+            Finish(pipeline, FinishReason.Eos); // a drafted run answers its stop id on the first logits row with nothing generated, exactly as an undrafted one finishes there
             return;
         }
+
+        int first = sampled.Value;
 
         pipeline.Generated.Add(first);
         Stats.PrefillSampledTokens++;
@@ -1081,6 +1206,124 @@ public sealed class GenerationScheduler : IDisposable
     }
 
     private sealed record LanePrefillAttempt(RequestPipeline Pipeline, int Chunk, System.Threading.Tasks.Task<long> Forward);
+
+    /// <summary>
+    /// Advances one drafted boundary for every lane this boundary gathered, in ascending pipeline id order. Each run advances through its own decoder:
+    /// that object's seeded sampler and transform authority are the only source of draws for its sequence, so no merged logits row and no second RNG
+    /// stream is involved anywhere on a drafted lane — which is why an accepted window feeds exactly the tokens the same sequence would have fed
+    /// undrafted, appends exactly those positions, and stops on eos or its ceiling where an ordinary boundary would have. A lane whose window's
+    /// worst-case new blocks do not fit this boundary's remaining headroom is deferred with the shortfall named rather than run partially: nothing about
+    /// that sequence — its tokens, sampler state, tallies, slot, or reservation — moves at a deferred boundary, and it composes again later. Returns how
+    /// many lanes advanced forwards here. Tallies land on <see cref="Stats"/> from the same per-boundary outcome object the drafted run reports, so what
+    /// this scheduler counts is what its runs proposed and accepted.
+    /// </summary>
+    private int AdvanceDraftedLanes(ref int blocksLeft)
+    {
+        if (_draftLanes.Count == 0)
+        {
+            return 0; // every scheduler nobody handed a draft head to: nothing here runs, and ordinary steps are untouched
+        }
+
+        int advanced = 0;
+
+        foreach (RequestPipeline pipeline in _draftLanes)
+        {
+            if (!pipeline.IsDecoding || pipeline.IsFinished)
+            {
+                continue; // cancelled at this boundary or already finished: its lane issues no forward
+            }
+
+            SpeculativeDecoder drafter = pipeline.Drafter!;
+            int windowCeiling = pipeline.DraftBoundaryForwardCeiling;
+            int crossings = NewBlocksForAppends(pipeline.Kv.Length, windowCeiling);
+
+            if (crossings > blocksLeft)
+            {
+                _draftLaneDeferralScratch.Add(
+                    $"pipeline {pipeline.Id}: its drafted boundary can reach {windowCeiling} verify forward(s), crossing {crossings} new KV block(s), " +
+                    $"while only {blocksLeft} allocatable remained at this boundary.");
+                Volatile.Write(ref _deferredDraftLanes, Volatile.Read(ref _deferredDraftLanes) + 1);
+                continue; // a deferral: no forward ran for it here, so nothing about its sequence, sampler, tallies, slot, or reservation moved
+            }
+
+            int positionBefore = pipeline.Kv.Length;
+            Action<int>? streaming = pipeline.Request.OnTokenId is null ? null : token => pipeline.Request.OnTokenId.Invoke(token);
+
+            DraftedAdvance boundary = drafter.Advance(
+                (token, kv) => _model.DecodeNext(token, kv),
+                pipeline.Kv,
+                pipeline.Request.PromptTokens,
+                pipeline.Request.GenerationTokenCeiling,
+                pipeline.Request.EosId,
+                streaming);
+
+            DraftStepOutcome draft = boundary.Draft;
+
+            // The run emitted its authoritative tokens in order and the control plane mirrors them into the pipeline once per boundary — this is the single
+            // token producer for a drafted sequence, which keeps the decoder's own transform history and the reported outcome describing the same stream.
+            // A continuing token streams through the request's hook exactly as an ordinary decode step streams it: neither the stop token nor the token that
+            // hits the ceiling is emitted or streamed here either.
+            pipeline.Generated.AddRange(boundary.EmittedTokens);
+
+            Stats.DecodeTokensAdvanced += boundary.EmittedTokens.Count;
+            Stats.DraftedDecodeSteps++;
+            Stats.DraftsProposed += draft.ProposedCount;
+            Stats.DraftsAccepted += draft.AcceptedCount;
+            Stats.DraftsRejected += draft.ProposedCount - draft.AcceptedCount;
+
+            if (draft.FirstMismatchIndex is not null)
+            {
+                Stats.DraftMismatchedSteps++;
+            }
+
+            int appended = pipeline.Kv.Length - positionBefore; // every forward that ran fed one authoritative token and appended exactly one position
+            blocksLeft -= NewBlocksForAppends(positionBefore, Math.Max(appended, 0));
+
+            if (boundary.Finished is FinishReason reason)
+            {
+                Finish(pipeline, reason); // eos and length land where an undrafted boundary would have landed them: same emit-then-check order
+            }
+            else
+            {
+                pipeline.PendingToken = drafter.PendingToken; // the last accepted sample now awaits its next forward, as an ordinary boundary leaves it
+            }
+
+            advanced++;
+        }
+
+        if (_draftLaneDeferralScratch.Count > 0)
+        {
+            Volatile.Write(ref _draftLaneDeferralsView, [.. _draftLaneDeferralScratch]);
+        }
+        else
+        {
+            Volatile.Write(ref _draftLaneDeferralsView, NoDraftLaneDeferrals);
+        }
+
+        return advanced;
+    }
+
+    // How many new physical blocks a run of `appends` forwards starting at position `firstAppendPosition` crosses, under the same rule the merged-window
+    // guard uses for one append: a sequence takes a fresh block when its length is a whole multiple of this pool's block size. Sequences reaching decode
+    // already hold their whole prompt in KV — adopted or forwarded — so the window never starts at zero except as a defensive case. The multiples are
+    // counted arithmetically rather than walked, because a drafted boundary's ceiling is bounded by its remaining generation budget and this runs per lane.
+    private int NewBlocksForAppends(int firstAppendPosition, int appends)
+    {
+        if (appends <= 0)
+        {
+            return 0;
+        }
+
+        int blockTokens = _pool.BlockTokens;
+
+        if (firstAppendPosition == 0)
+        {
+            return 1 + NewBlocksForAppends(1, appends - 1); // the first append of a fresh sequence takes block zero, like the single-append guard says
+        }
+
+        int last = firstAppendPosition + appends - 1;
+        return Math.Max(last / blockTokens - (firstAppendPosition - 1) / blockTokens, 0);
+    }
 
 
 

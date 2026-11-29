@@ -1,4 +1,4 @@
-Scope: This page follows one OpenAI-compatible generation request through HTTP routing, model facade encoding, scheduler admission, prefix adoption, prefill/decode forwards, sampling, output parsing, and result publication, plus the encoder-only (`type 'embed'`) serving posture that answers pooled vectors instead of sampled tokens. As of 2026-11-27 this reflects implemented behavior under `src/` only; planned lifecycle stages are not described as current.
+Scope: This page follows one OpenAI-compatible generation request through HTTP routing, model facade encoding, scheduler admission, prefix adoption, prefill/decode forwards, sampling, output parsing, and result publication, plus the encoder-only (`type 'embed'`) serving posture that answers pooled vectors instead of sampled tokens. As of 2026-11-29 this reflects implemented behavior under `src/` only; planned lifecycle stages are not described as current.
 
 # Request lifecycle: chat completion through generation internals
 
@@ -159,11 +159,15 @@ The sampler order is fixed:
 
 Paths: `src/Lair.Models/Scheduling/RequestPipeline.cs`, `src/Lair.Sampling/Sampler.cs`.
 
+The same transition has one variant, reachable only through an internal seam: a pipeline admitted with a host-supplied draft head samples this first token through its own `SpeculativeDecoder` over that sequence's prefill logits row instead of the control plane's per-row sampling step, so the run's single seeded sampler owns every draw it takes — and logprob capture is refused at admission for such a submission rather than silently producing no entries. See [sampling-and-drafting.md](./sampling-and-drafting.md) ("Drafted lanes through the scheduler") for the refusal semantics; served routes never take this path, because nothing in configuration or on the wire supplies a draft head.
+
 ### 9. Decode batching and continuous advancement
 
 Once decoding starts, pipelines advance one token per shared engine step up to the model's batch ceiling (`MaxBatchSequences = 16`). Each pipeline samples from its own logits row after the batched forward; merged decode steps do not expose different token behavior than unmerged stepping would produce. This is why stage transitions are control-plane facts rather than kernel-behavior facts: a pipeline may ride a later merged step without changing what tokens it sees or emits.
 
 Streaming requests receive decoded pieces as they settle while the final result still carries aggregate accounting and finish reason. A strip reasoning policy withholds recognized regions from streamed content exactly when boundaries become settled, so split markers do not leak partial hidden text onto the wire.
+
+A host-supplied drafted lane advances apart from these windows: it never joins a batched step, runs one whole boundary per scheduler step through single-token verify forwards on the scheduler thread in ascending pipeline id order, and defers at a boundary when its window's appends do not fit that boundary's block headroom. Ordinary pipelines compose and merge exactly as they would if no drafted lane existed; only such a lane is excluded from candidates (`src/Lair.Models/Scheduling/GenerationScheduler.cs`, `DraftLane`).
 
 Paths: `src/Lair.Models/Scheduling/GenerationScheduler.cs`, `src/Lair.Http/ApiApp.cs`.
 
@@ -280,6 +284,7 @@ flowchart TD
 | Concurrency full with queue disabled | Scheduler concurrency gate refuses admission naming quota; no pipeline advancement starts for the rejected request. |
 | Queue wait timeout or capacity revalidation failure | Waiting submissions can still be refused after wake because waiting reserves nothing: KV blocks and budgets are not consumed by unadmitted requests. |
 | Context/token-budget over-limit | Admission-side validation rejects before engine advancement consumes shared prefix adoption slots, prefill windows, decode steps, or token budget counters for that request. |
+| Drafted submission this scheduler cannot carry (batched verify posture, logprob capture, absent head, prompt plus ceiling past max context) | `SchedulerDraftingRefusalException` from the internal drafting seam before an admission slot is taken: no pipeline, pool window, tally, or forward advances for it. No served route reaches this boundary — nothing in configuration supplies a draft head. |
 
 ## Related lifecycle notes
 
@@ -288,5 +293,5 @@ For deeper subsystem behavior, these sibling engine pages carry the detail:
 - [scheduling.md](scheduling.md) — admission slots, merged steps, arbiter cost model, prefill lanes, budgets.
 - [kv-cache.md](kv-cache.md) — block pools and sequences both routes address, prefix sharing and copy-on-write, quantized KV pairs.
 - [tokenizer-templating-tools.md](tokenizer-templating-tools.md) — tokenizer profiles and BOS policy, chat templates, tool parsing, reasoning regions.
-- [sampling-and-drafting.md](sampling-and-drafting.md) — sampler stage order, penalties, logprobs, drafting seams (the sampled route only).
+- [sampling-and-drafting.md](sampling-and-drafting.md) — sampler stage order, penalties, logprobs, drafting seams including host-supplied drafted lanes through the scheduler (the sampled route only for everything else).
 - [monitoring-and-metrics.md](monitoring-and-metrics.md) — lifecycle frames, encode-side counters, and what each serving posture publishes.

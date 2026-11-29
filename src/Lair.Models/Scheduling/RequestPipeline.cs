@@ -1,5 +1,7 @@
 using Lair.Kv;
+using Lair.Models.Engine;
 using Lair.Sampling;
+using Lair.Sampling.Drafting;
 
 namespace Lair.Models.Scheduling;
 
@@ -42,6 +44,11 @@ internal sealed class RequestPipeline
     private int _cancelRequested;
 
     public RequestPipeline(ScheduledRequest request, CancellationToken ct, IKvPool pool, long id)
+        : this(request, ct, pool, id, null, 0)
+    {
+    }
+
+    internal RequestPipeline(ScheduledRequest request, CancellationToken ct, IKvPool pool, long id, DraftLane? draftLane, int vocabSizeForHead)
     {
         Request = request;
         Cancellation = ct;
@@ -50,6 +57,30 @@ internal sealed class RequestPipeline
         Kv = pool.NewSequence(); // the sequence type this pool's storage is addressed by — float slots or a quantized pair's groups
         Outcome = new TaskCompletionSource<SequenceOutcome>(TaskCreationOptions.RunContinuationsAsynchronously);
         Handle = new PipelineHandle(this);
+
+        if (draftLane is null)
+        {
+            if (vocabSizeForHead != 0)
+            {
+                throw new ArgumentOutOfRangeException(nameof(vocabSizeForHead), "only a drafted pipeline names the vocabulary its draft head proposes inside.");
+            }
+
+            // Ordinary submission: no lane, no decoder, and every boundary of this pipeline stays an ordinary decode step exactly as before
+            // drafted lanes existed. This is the shape every public path through the scheduler produces.
+        }
+        else if (vocabSizeForHead <= 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(vocabSizeForHead), "a drafted pipeline needs the target vocabulary its draft head proposes inside.");
+        }
+        else
+        {
+            // A drafted pipeline carries its whole run in one decoder: that object's seeded sampler, transform authority, and history are the
+            // only source of this sequence's draws from here on. The control plane's own Sampler stays unused for it, so no second RNG stream can
+            // interleave with the drafted stream — which is what makes a drafted run's decisions one-for-one identical to the same request
+            // stepping undrafted, and why logprob capture (whose entries come from SampleFrom) cannot ride this lane.
+            DraftLane = draftLane;
+            Drafter = new SpeculativeDecoder(request.Sampling, draftLane.Head, vocabSizeForHead);
+        }
     }
 
     public long Id { get; }
@@ -67,6 +98,15 @@ internal sealed class RequestPipeline
     public TaskCompletionSource<SequenceOutcome> Outcome { get; }
 
     public PipelineHandle Handle { get; }
+
+    /// <summary>The drafting lane this pipeline advances with — its host-supplied head and verify posture — or null when every one of its boundaries is an ordinary decode step. Fixed at admission: swapping heads mid-run would move what this sequence's sampler saw.</summary>
+    public DraftLane? DraftLane { get; }
+
+    /// <summary>This drafted run's single sampling authority, built once from the request's own sampling params and holding one seeded sampler for its whole stream. Null for a pipeline with no lane — such a pipeline keeps this control plane's <see cref="Sampler"/> and per-row <see cref="SampleFrom"/> authority.</summary>
+    public SpeculativeDecoder? Drafter { get; }
+
+    /// <summary>True while this pipeline advances as a drafted lane. This is what keeps it out of merged step composition entirely: its boundaries run one forward at a time on the scheduler thread instead of riding a batched window.</summary>
+    public bool IsDrafted => DraftLane is not null;
 
     /// <summary>This pipeline's position in its state machine, as of the last stage transition on the scheduler thread.</summary>
     public PipelineStage Stage { get; private set; } = PipelineStage.Admitted;
@@ -120,6 +160,15 @@ internal sealed class RequestPipeline
 
     /// <summary>True while this pipeline still has token budget left to advance.</summary>
     public bool HasBudget => Generated.Count < Request.GenerationTokenCeiling;
+
+    /// <summary>
+    /// Largest number of verify forwards the next boundary of a drafted pipeline can reach: its head's proposal cap, floored at one because an
+    /// empty window still runs exactly one ordinary decode step, clamped to whatever generation budget remains. A drafted boundary never outruns
+    /// this ceiling, so it is also what append headroom must cover before the run advances — the arithmetic that keeps a drafted lane from tripping
+    /// the pool mid-boundary (with accepted tokens already emitted and no way to unwind them) instead of being deferred at the boundary with the
+    /// shortfall named. Callers consult this only for a pipeline where <see cref="IsDrafted"/> is true.
+    /// </summary>
+    public int DraftBoundaryForwardCeiling => Math.Min(Math.Max(1, DraftLane!.Head.MaxDraftTokens), Request.GenerationTokenCeiling - Generated.Count);
 
     // ------------------------------------------------------------------ per-pipeline sampling authority
 

@@ -1,4 +1,4 @@
-Scope: Pipelines vs merged steps, routes and segments, arbiter cost model, concurrency caps and queueing, fairness, prefill lanes, token budgets, hot-reload of scheduling knobs. As of 2026-11-27 this reflects implemented behavior under `src/` only; planned surfaces are not described as current.
+Scope: Pipelines vs merged steps, routes and segments, arbiter cost model, concurrency caps and queueing, fairness, prefill lanes, token budgets, hot-reload of scheduling knobs, host-supplied drafted lanes. As of 2026-11-29 this reflects implemented behavior under `src/` only; planned surfaces are not described as current.
 
 # Scheduling internals
 
@@ -9,7 +9,7 @@ The scheduler class is `GenerationScheduler` (`src/Lair.Models/Scheduling/Genera
 - `_inbox` carries admitted submissions waiting for the next step boundary.
 - `_active` is the pipeline working set, sorted ascending by pipeline id at each boundary; ids are handed out in admission submission order, so the oldest admitted sequence advances first.
 - cancellation is observed before forward work for that boundary.
-- every decoding pipeline participates in shared decode steps, with at most one prefill chunk interleaved into a boundary. A merged step gives each pipeline its own logits row and sampler stream; merging changes when math runs, not what tokens the sequence produces.
+- every decoding pipeline participates in shared decode steps, with at most one prefill chunk interleaved into a boundary. A merged step gives each pipeline its own logits row and sampler stream; merging changes when math runs, not what tokens the sequence produces. The exception is a host-supplied drafted lane, which advances on its own forwards outside every window (see "Drafted lanes arrive outside merged windows").
 
 ## Pipeline states
 
@@ -88,6 +88,31 @@ public const int MaxPrefillRowWidth = 64;
 ```
 
 Path: `src/Lair.Models/Engine/TransformerModel.cs`. Prefill row width is independent of decode batch cap and must land within the engine ceiling or be narrowed by a declared prefill-buffer posture. Out-of-range resolved widths refuse at engine open.
+
+## Drafted lanes arrive outside merged windows
+
+A pipeline carrying a host-supplied draft head joins no merged window at all: its boundaries consume forwards one authoritative token at a time, so there is no batched logits row to hand it and nothing about an unmerged step's row for it to be identical to. Such pipelines are gathered into the boundary's drafted-lane list instead of the candidate set (`src/Lair.Models/Scheduling/GenerationScheduler.cs`), which means composition counts exactly what it counted when no draft head exists — a scheduler nobody handed a head has an empty lane list and every pipeline rides windows as before.
+
+```mermaid
+sequenceDiagram
+    participant S as GenerationScheduler (step boundary)
+    participant C as StepCompositionArbiter
+    participant E as TransformerModel
+    participant D as SpeculativeDecoder (one per drafted pipeline)
+    S->>C: candidates (decoding pipelines with no draft head)
+    C-->>S: merged windows, deferrals named
+    S->>E: DecodeBatch over each composed window
+    Note over E,S: each window's sequences sample their own row and sampler stream
+    S->>D: Advance one drafted boundary per lane (ascending pipeline id), after the windows ran
+    D->>E: DecodeNext once per authoritative token of the accepted prefix
+    D-->>S: DraftedAdvance(EmittedTokens, DraftStepOutcome, Finished?) → tallies folded into SchedulerStats
+```
+
+The drafting seam is assembly-internal and per submission: `GenerationScheduler.SubmitDrafted(request, lane, ct)` with `DraftLane(IDraftHead Head, DraftVerifyPosture Posture)` (`src/Lair.Models/Scheduling/DraftLane.cs`, internal). No config key, no wire flag, no served-model default hands a scheduler a draft head, and every ordinary `Submit` builds a pipeline carrying no lane. A drafted pipeline's whole run carries one `SpeculativeDecoder`: that object's seeded sampler and transform authority are the only source of its draws — including the first token, which comes from its own prefill logits row rather than the control plane's per-row sampling step (`src/Lair.Models/Scheduling/RequestPipeline.cs`, `AdvanceAfterPrefillChunk`).
+
+Append headroom is decided before a drafted boundary runs. A boundary can reach at most `min(max(head.MaxDraftTokens, 1), remaining generation budget)` forwards — an empty window still runs exactly one ordinary decode step — and the new blocks those forwards would cross are checked against this boundary's allocatable blocks (`GenerationScheduler.NewBlocksForAppends`). A lane that does not fit is deferred with its shortfall recorded on internal diagnostics (`DeferredDraftLaneBoundaries`, `LastDraftLaneDeferrals`): no forward ran for it, so nothing about its tokens, sampler state, tallies, slot, or reservation moved, and it advances at a later boundary. Deferred drafted lanes are counted apart from composition deferrals reported by the arbiter; neither kind is an admission refusal.
+
+Counters keep their meanings across both paths: `WindowSequenceSum` accounts only sequences that rode merged windows, while `DecodeTokensAdvanced` includes each drafted run's emitted tokens, and a prefill-sampled first token rides `PrefillSampledTokens` whether the sequence was drafted or not — so completion accounting stays identical. Drafted-lane tallies (`DraftedDecodeSteps`, `DraftsProposed`, `DraftsAccepted`, `DraftsRejected`, `DraftMismatchedSteps`) live on `SchedulerStats` only; the monitor bus samples an explicit field list and publishes none of them (`src/Lair.Http/Monitoring/EngineMetricsBus.cs`). Drafted lanes also take no part in a device co-scheduling window's grant: they launch single-sequence forwards rather than composed windows.
 
 ## Arbiter cost model for prompt chunks
 
@@ -206,3 +231,4 @@ Path: `src/Lair.Http/Config/ConfigReload.cs`, `src/Lair.Http/ApiContracts.cs`.
 - KV reservations the pool cannot back after cached-prefix eviction: refused as capacity exhaustion rather than admitted then tripped mid-run (`src/Lair.Models/Scheduling/GenerationScheduler.cs`).
 - Device fair-share candidates beyond current grant room: deferred, not admission-refused; they hold their slot and ride a later boundary (`src/Lair.Models/Scheduling/DeviceCoScheduler.cs`, `src/Lair.Models/Scheduling/GenerationScheduler.cs`).
 - Dedicated prefill lanes crossing split routes or quantized attention postures: refused at model open because the opened execution posture cannot carry that combination today (`src/Lair.Http/GenerationService.cs`).
+- Drafted submissions this scheduler cannot serve: batched window verification (its scratch blocks sit outside lifetime reservations and per-boundary append arithmetic), logprob capture on a drafted lane, a lane with no head, and a sequence whose prompt plus generation ceiling passes the model's max context — each refused by name before any admission slot is taken, so nothing is reserved, tallied, or advanced for it (`src/Lair.Models/Scheduling/DraftLane.cs`, `SchedulerDraftingRefusalException`).

@@ -91,6 +91,8 @@ Additive model-fact fields serialize null or zero until the owning service attac
 | Expert residency facts | `metrics_residency_tier`, `metrics_residency_hot_units`, `metrics_residency_budget_bytes`, `metrics_residency_resident_bytes`, `metrics_residency_hits_total`, `metrics_residency_misses_total`, `metrics_residency_saved_bytes_estimate_total` | Residency tier posture, hot expert units admitted now, admission budget bytes (RAM quota less working-set reserve stated at open), resident bytes across admitted chains, cumulative residency hits/misses since open, and estimated slab bytes kept out of the cold gather path. A serve with no residency-backed model reports null rather than zeros (`src/Lair.Http/Monitoring/MetricsSnapshot.cs`). |
 | Update candidate fact | `metrics_update_candidate` | Report-only hub update candidate for a pinned model pack when present; absent/null means no published source, no candidate found, or check unavailable (`src/Lair.Http/Monitoring/MetricsSnapshot.cs`, `src/Lair.Http/GenerationService.cs`). |
 
+The bus samples an explicit list of scheduler counters (`EngineMetricsBus.Sample`), so anything the step loop tracks beyond that list stays off this surface. Drafted-lane tallies — boundaries advanced, drafts proposed/accepted/rejected, and mismatched boundaries — are maintained on `SchedulerStats` for internal and test reporting only ([scheduling.md](./scheduling.md), [sampling-and-drafting.md](./sampling-and-drafting.md)); no `metrics_draft_*` key exists in this build.
+
 ## Request lifecycle frames and tok/s samples
 
 Request lifecycle frames correlate with HTTP responses through the existing `x-lair-request-id` value. Event names are:
@@ -196,7 +198,7 @@ Implemented refusal/exit semantics:
 
 ## What the monitor refuses or omits today
 
-The monitor path is observational and has no mutation seam: `MonitorCommand` reads SSE frames and prints them; it carries no config apply, scheduler action, admission decision, ledger mutation, or engine-control code (`src/Lair.Host/Monitoring/...`, `src/Lair.Host/MonitorCommand.cs`). Engine-side composition diagnostics are observer-only too: the last step-composition report says which candidates merged on which segment and what kept any out for tests/internal accounting only; no admission decision, response shape, or forward path consults it (`src/Lair.Models/Scheduling/GenerationScheduler.cs`, `src/Lair.Http/GenerationService.cs`).
+The monitor path is observational and has no mutation seam: `MonitorCommand` reads SSE frames and prints them; it carries no config apply, scheduler action, admission decision, ledger mutation, or engine-control code (`src/Lair.Host/MonitorCommand.cs`). Engine-side composition diagnostics are observer-only too: the last step-composition report says which candidates merged on which segment and what kept any out for tests/internal accounting only; no admission decision, response shape, or forward path consults it (`src/Lair.Models/Scheduling/GenerationScheduler.cs`, `src/Lair.Http/GenerationService.cs`).
 
 Specific omissions/refusals:
 
