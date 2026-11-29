@@ -1,0 +1,17 @@
+profile=lair-lab
+repo=/root/lair-measurements/qwen25-small-cpu/repo-q4k-residency-placement
+commit=b339706af1a1602f8b09669f34f87abd5ef1f26d
+kernel=Linux lair 6.8.12-43-pve #1 SMP PREEMPT_DYNAMIC PMX 6.8.12-43 (2026-08-18T13:29Z) x86_64 GNU/Linux
+processors=64
+file=/sys/devices/system/node/possible value=0-1
+file=/sys/devices/system/node/online value=0-1
+file=/sys/devices/system/node/node0/cpulist value=0-15,32-47
+file=/sys/devices/system/node/node1/cpulist value=16-31,48-63
+
+posture=t8_phys command_taskset="taskset -c 0-15" threads=8 arm_threads=8
+posture=t16_ht command_taskset="taskset -c 0-15,32-47" threads=16 arm_threads=16
+posture=unpinned_t32 command_taskset="" unpinned=true threads=32 arm_threads=32
+
+bench_tool=q4k-widebatch reps=7 shapes=11008x2048,2048x11008 counts=32,64 arms=auto,streaming,tile,integer-dot,repacked-w8
+repacked_options=--repacked-residency 8 --repacked-cap-mb auto --repacked-residency-node auto
+placement_gate=non-strict HostAuto ask; promotion proof is reported but not required for measurement
