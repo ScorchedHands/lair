@@ -33,6 +33,12 @@ public sealed record DraftedRunResult(FinishReason Reason, IReadOnlyList<int> To
 /// feeds (the pending token, then each accepted sample), same append order, same logits rows. The result stream is therefore
 /// identical to running the same model and sampling posture without drafting, boundary grouping included — a drafted run's
 /// per-token decisions are one-for-one the baseline step sequence.
+///
+/// A run wired for logprob capture reports each authoritative sample through <see cref="Sampler.LogProbsFor"/> over that
+/// sample's own transformed logits row — the same distribution an ordinary pipeline's sampling step would report from its
+/// row, computed by this run's own sampler so temperature/greedy posture and candidate ordering match. Capture reads the row
+/// it was sampled from without mutating it or drawing anything: no extra forward, no extra RNG use, and rejected proposals
+/// (never sampled) get no entry, exactly as a stop token does. A run built without capture never evaluates logprobs at all.
 /// </summary>
 public sealed class SpeculativeDecoder
 {
@@ -45,10 +51,36 @@ public sealed class SpeculativeDecoder
     // The logits row the most recent accepted sample came from, snapshotted after transforms so a draft head sees exactly
     // what was sampled from. Heads that ignore it pay only the copy.
     private float[]? _lastSampledLogits;
+
+    // Where this run's authoritative samples report their logprob entries when its caller wired capture: one entry per emitted sample, handed over at the
+    // moment that token was sampled. Both stay null for a construction without capture — such a run never evaluates LogProbsFor and allocates nothing here.
+    private readonly Action<TokenLogprob>? _logProbSink;
+
+    // The top-candidate window each captured entry reports (the chosen token is always included), when capture is wired.
+    private readonly int? _logProbTopN;
+
     private int _pendingToken;
     private bool _started;
 
     public SpeculativeDecoder(SamplingParams sampling, IDraftHead head, int vocabSize)
+        : this(sampling, head, vocabSize, logProbSink: null, logProbTopN: null)
+    {
+    }
+
+    /// <summary>
+    /// Constructs a run that reports every authoritative sample's logprob entry through <paramref name="logProbSink">logProbSink</paramref>, computed by this
+    /// run's own sampler over the exact transformed row it sampled from — the distribution an ordinary pipeline's capture step would have reported for the same
+    /// posture. A proposal never matched is never sampled, so nothing reaches the sink for it; a stop token ends its sequence without being emitted and gets no
+    /// entry either. Computing an entry draws no number and mutates no row: sampling decisions stay exactly what they were with capture unwired.
+    /// </summary>
+    public SpeculativeDecoder(SamplingParams sampling, IDraftHead head, int vocabSize, Action<TokenLogprob> logProbSink, int logProbTopN)
+        : this(sampling, head, vocabSize, (Action<TokenLogprob>?)logProbSink, (int?)logProbTopN)
+    {
+        ArgumentNullException.ThrowIfNull(logProbSink);
+        ArgumentOutOfRangeException.ThrowIfNegative(logProbTopN);
+    }
+
+    private SpeculativeDecoder(SamplingParams sampling, IDraftHead head, int vocabSize, Action<TokenLogprob>? logProbSink, int? logProbTopN)
     {
         ArgumentNullException.ThrowIfNull(sampling);
         ArgumentNullException.ThrowIfNull(head);
@@ -58,6 +90,8 @@ public sealed class SpeculativeDecoder
         _sampler = new Sampler(sampling); // one RNG stream for this run's whole sequence, like a pipeline owns its sampler
         _head = head;
         _vocabSize = vocabSize;
+        _logProbSink = logProbSink;
+        _logProbTopN = logProbTopN;
     }
 
     /// <summary>Accept-rate accounting accumulated across every boundary of this run.</summary>
@@ -76,7 +110,8 @@ public sealed class SpeculativeDecoder
     /// Samples this run's first generated token from already-computed prefill logits, mirroring how a served pipeline turns
     /// its prompt window into a decode boundary: transforms over the history so far (the prompt), one sample, and no forward.
     /// Returns null when that sample is <paramref name="eosId"/> — the sequence finished before any drafting happened, exactly
-    /// as an undrafted run would finish at eos on its first logits row.
+    /// as an undrafted run would finish at eos on its first logits row. When this run was constructed for logprob capture, the
+    /// emitted token's entry rides the sink from that same transformed prefill row; a stop sample reports no entry.
     /// </summary>
     public int? StartFromLogits(Span<float> logits, IReadOnlyList<int> promptTokens, int eosId)
     {
@@ -94,6 +129,8 @@ public sealed class SpeculativeDecoder
             return null;
         }
 
+        CaptureAuthority(logits, first); // this run's own capture step on its prefill row — no entry for a stop token, same as an ordinary pipeline's sampling step
+
         _generated.Add(first);
         _pendingToken = first;
         _started = true;
@@ -106,7 +143,9 @@ public sealed class SpeculativeDecoder
     /// target's own samples and stopping at the first mismatch — whose target token is emitted as ordinary output. Eos ends
     /// the boundary with <see cref="FinishReason.Eos"/> (the stop token is not emitted); exhausting the generation ceiling
     /// ends it with <see cref="FinishReason.Length"/> after that final token's normal emit-and-check, mirroring the served
-    /// decode loop step for step. Requires a started run and remaining budget.
+    /// decode loop step for step. Every emitted authoritative sample reports its logprob entry through a wired sink (a run
+    /// without capture reports none); nothing is reported for a proposal this seam never matched or for the stop token. Requires
+    /// a started run and remaining budget.
     /// </summary>
     public DraftedAdvance Advance(
         Func<int, IKvSequence, Span<float>> verifyForward,
@@ -165,6 +204,8 @@ public sealed class SpeculativeDecoder
             }
 
             _lastSampledLogits = [.. logits]; // snapshot after transforms: what this boundary's sampler actually saw
+
+            CaptureAuthority(logits, next); // captured from this step's own transformed row while the forward buffer still holds it — before any later verify forward overwrites that buffer
 
             bool hasProposal = accepted < proposals.Count;
             if (hasProposal)
@@ -264,6 +305,22 @@ public sealed class SpeculativeDecoder
         }
 
         return _sampler.Sample(row);
+    }
+
+    // One authoritative sample's logprob entry over the very row this run sampled from: the same reporting an ordinary pipeline's sampling step performs on its
+    // own transformed row — LogProbsFor softmaxes at the configured temperature before any top-k/top-p cut (greedy reports at temperature 1), sorts descending with
+    // ties toward the lower id, and always includes the chosen token. Only finite logits are candidates here because this run's sampler drew from exactly those, so
+    // no entry can name a non-finite token. The read mutates nothing on the row and touches no generator state: capture cannot move a token, an RNG draw, or what
+    // a draft head sees next. A run built without capture returns straight away — nothing evaluated, nothing allocated per sample.
+    private void CaptureAuthority(ReadOnlySpan<float> sampledRow, int sampledToken)
+    {
+        if (_logProbSink is null || _logProbTopN is null)
+        {
+            return; // no capture wired for this run
+        }
+
+        (double logProb, IReadOnlyList<(int TokenId, double LogProb)> candidates) = _sampler.LogProbsFor(sampledRow, sampledToken, _logProbTopN.Value);
+        _logProbSink(new TokenLogprob(sampledToken, logProb, candidates));
     }
 
     // Fresh history array per proposal: prompt plus every accepted sample so far, the same view a served pipeline's

@@ -13,7 +13,8 @@ namespace Lair.Tests;
 /// submission — alone or merged with others — carries exactly the token stream, completion accounting, and step-composition counters it carried
 /// before drafted lanes existed; a lane handed a scripted head produces that same stream boundary by boundary while its accepted/rejected windows land
 /// on the scheduler's internal draft tallies; what a scheduled lane emits matches what the same head, model, and sampling posture produce through the
-/// drafting seam directly, append for append; logprob capture is refused rather than quietly dropped; batched window verification is refused by name with
+/// drafting seam directly, append for append; a sequential lane asked for logprob capture reports exactly the entries an undrafted capturing run produces — one per
+/// authoritative sample and none for a proposal that was never sampled — while batched window verification (the posture with no capture seam at all) is refused by name with
 /// no scratch block ever taken; and a drafted sequence's sampler is its run's own authority, independent of any ordinary pipeline stepping beside it.
 /// </summary>
 [Trait("Category", "Mtp")]
@@ -309,48 +310,86 @@ public sealed class MtpSchedulerLaneTests : IDisposable
         Assert.Equal(direct.Tallies.StepsAdvanced, stats.DraftedDecodeSteps);
     }
 
-    // ---------------------------------------------------------------- refusals: logprob capture and batched verify
+    // ---------------------------------------------------------------- logprob capture rides this lane's own sampling authority
 
-    [Fact]
-    public async Task DraftedSubmissionAskingLogProbCapture_RefusedNamingCapture_AndNothingAdmittedOrTallied()
+    [Theory]
+    [InlineData(true, 0)]  // greedy posture through an oracle head whose windows are accepted whole
+    [InlineData(false, 0)] // seeded sampling posture through the same accepting head
+    [InlineData(true, 1)]  // greedy through a head proposing out-of-continuation ids wherever it is consulted
+    [InlineData(false, 1)] // seeded posture on that rejecting shape
+    [InlineData(true, 2)]  // greedy through an accept-prefix/reject-tail head: captures land across mixed boundaries too
+    [InlineData(false, 2)] // seeded posture on that same mixed accept-prefix/reject-tail shape
+    public async Task DraftedSequentialLane_AskingLogProbCapture_ReportsExactlyWhatAnUndraftedCapturingRun_Reports(bool greedy, int headShape)
     {
-        string path = SyntheticLlamaGguf.Write("lane-logprob-refusal");
+        string path = SyntheticLlamaGguf.Write("lane-logprob-capture");
         _tempFiles.Add(path);
 
-        using LaneHarness harness = new(path);
+        SamplingParams sampling = greedy ? Greedy : new() { Temperature = 0.7f, TopK = 40, TopP = 1.0f, Seed = 20261130 };
+        ScheduledRequest capturing = Request([1, 2, 3], GenerationCeiling) with { Sampling = sampling, LogProbTopN = 3 };
 
-        int freeBefore = harness.Pool.FreeBlocks;
-        int usedBefore = harness.Pool.UsedBlocks;
+        SequenceOutcome undraftedCapturing;
+        using (LaneHarness harness = new(path))
+        {
+            undraftedCapturing = await harness.Scheduler.Submit(capturing, CancellationToken.None).Completion;
+        }
 
-        ScheduledRequest capturing = Request([1, 2, 3], GenerationCeiling) with { LogProbTopN = 3 };
+        // The reference this lane must reproduce: every generated token carries an entry here because the sentinel stop id keeps the run on its ceiling — including the length-final token.
+        Assert.Equal(GenerationCeiling, undraftedCapturing.CompletionTokens);
+        IReadOnlyList<TokenLogprob> referenceEntries = undraftedCapturing.LogProbs ?? [];
+        Assert.Equal(undraftedCapturing.CompletionTokens, referenceEntries.Count);
 
-        SchedulerDraftingRefusalException refused = Assert.Throws<SchedulerDraftingRefusalException>(
-            () => harness.Scheduler.SubmitDrafted(capturing, DraftLane.SequentialDraftLane(EmptyHead()), CancellationToken.None));
+        ScriptedDraftHead head = headShape switch
+        {
+            0 => OracleHead(undraftedCapturing.GeneratedTokens, 3, capturing.PromptTokens.Length),
+            1 => WrongHead(undraftedCapturing.GeneratedTokens, 4),
+            _ => PrefixThenWrongHead(undraftedCapturing.GeneratedTokens, capturing.PromptTokens.Length),
+        };
 
-        Assert.Contains("refuses logprob capture", refused.Message, StringComparison.Ordinal);
-        Assert.Equal(3, capturing.LogProbTopN); // the request itself is untouched by the refusal
+        SequenceOutcome draftedCapturing;
+        SchedulerStats capturingStats;
+        using (LaneHarness harness = new(path))
+        {
+            draftedCapturing = await harness.Scheduler.SubmitDrafted(capturing, DraftLane.SequentialDraftLane(head), CancellationToken.None).Completion;
+            capturingStats = harness.Scheduler.Stats;
+        }
 
-        SchedulerStats stats = harness.Scheduler.Stats;
-        Assert.Equal(0, stats.SequencesAdmitted); // no slot was taken for a refused submission...
-        Assert.Equal(0, harness.Scheduler.AdvancingPipelineCount);
-        Assert.Equal(0, stats.DraftedDecodeSteps);
-        Assert.Equal(0, stats.DraftsProposed);
-        Assert.Equal(freeBefore, harness.Pool.FreeBlocks); // ...no window opened or block spent...
-        Assert.Equal(usedBefore, harness.Pool.UsedBlocks);
+        Assert.Equal(FinishReason.Length, draftedCapturing.FinishReason); // capture moved no token of this sequence: the same ceiling ends both runs
+        Assert.Equal(undraftedCapturing.GeneratedTokens, draftedCapturing.GeneratedTokens);
+        IReadOnlyList<TokenLogprob> laneEntries = draftedCapturing.LogProbs ?? [];
 
-        // The same sequence undrafted still carries its logprob captures through this control plane's own sampling step: the refusal did not bypass capture, it declined to draft.
-        SequenceOutcome capturingUndrafted = await harness.Scheduler.Submit(capturing, CancellationToken.None).Completion;
-        Assert.Equal(GenerationCeiling, (capturingUndrafted.LogProbs ?? []).Count);
-        Assert.Equal(GenerationCeiling, capturingUndrafted.CompletionTokens);
+        // Token ids, log probability values, and each entry's top-candidate list arrive in the same order through this lane as through an ordinary run: every value
+        // comes from LogProbsFor over the exact row that sequence's sampler consumed at that step.
+        AssertLogProbEntriesEqual(referenceEntries, laneEntries);
 
-        // And drafting stays available for the same posture without capture — a refusal here is per submission, not a closed lane.
-        SequenceOutcome drafted = await harness.Scheduler
-            .SubmitDrafted(capturing with { LogProbTopN = null }, DraftLane.SequentialDraftLane(EmptyHead()), CancellationToken.None)
-            .Completion;
+        for (int i = 0; i < laneEntries.Count; i++)
+        {
+            Assert.Equal(draftedCapturing.GeneratedTokens[i], laneEntries[i].TokenId); // one capture per authoritative sample in generation order — no extra or missing entries anywhere on the lane
+        }
 
-        Assert.Equal(capturingUndrafted.GeneratedTokens, drafted.GeneratedTokens); // empty-window head: every boundary is one ordinary step through the drafted lane
-        Assert.Empty(drafted.LogProbs ?? []); // a drafted run reports no captures — which is exactly why capture was refused on this lane rather than dropped
+        SequenceOutcome uncaptured;
+        SchedulerStats plainStats;
+        using (LaneHarness plain = new(path))
+        {
+            uncaptured = await plain.Scheduler
+                .SubmitDrafted(capturing with { LogProbTopN = null }, DraftLane.SequentialDraftLane(head), CancellationToken.None)
+                .Completion;
+
+            plainStats = plain.Scheduler.Stats;
+        }
+
+        Assert.Empty(uncaptured.LogProbs ?? []); // capture unwired: the lane evaluates nothing logprob-shaped and reports none, exactly as it did before capture existed
+        Assert.Equal(draftedCapturing.GeneratedTokens, uncaptured.GeneratedTokens); // the same head over the same posture samples the identical stream either way
+
+        // Asking for capture disturbed no drafting or accounting counter on this scheduler — what a capturing lane tallies is what its boundaries proposed and accepted.
+        Assert.Equal(capturingStats.DraftedDecodeSteps, plainStats.DraftedDecodeSteps);
+        Assert.Equal(capturingStats.DraftsProposed, plainStats.DraftsProposed);
+        Assert.Equal(capturingStats.DraftsAccepted, plainStats.DraftsAccepted);
+        Assert.Equal(capturingStats.DraftsRejected, plainStats.DraftsRejected);
+        Assert.Equal(capturingStats.DraftMismatchedSteps, plainStats.DraftMismatchedSteps);
+        Assert.Equal(plainStats.DecodeTokensAdvanced + plainStats.PrefillSampledTokens, uncaptured.CompletionTokens); // accounting still adds up with capture unwired
     }
+
+    // ---------------------------------------------------------------- refusals stay refused on postures this scheduler does not carry
 
     [Fact]
     public async Task DraftedSubmissionAskingBatchedVerify_RefusedNamingScratch_WithoutTouchingAnyBlock()
@@ -375,6 +414,22 @@ public sealed class MtpSchedulerLaneTests : IDisposable
         Assert.Equal(0, stats.SequencesAdmitted);
         Assert.Equal(0, stats.DraftedDecodeSteps);
         Assert.Equal(freeBefore, harness.Pool.FreeBlocks); // no scratch sequence was opened: the refusal never reached a forward at all
+        Assert.Equal(usedBefore, harness.Pool.UsedBlocks);
+
+        // Asking for logprob capture on that batched posture is refused by the same headroom reason and in the same order of decisions — sequential lanes carrying
+        // capture now changes nothing about what this posture costs the pool: still no scratch block, still nothing admitted or tallied.
+        ScheduledRequest capturingBatched = Request([1, 2, 3], GenerationCeiling) with { LogProbTopN = 3 };
+
+        SchedulerDraftingRefusalException refusedCaptureAsk = Assert.Throws<SchedulerDraftingRefusalException>(
+            () => harness.Scheduler.SubmitDrafted(capturingBatched, batched, CancellationToken.None));
+
+        Assert.Contains("carries no batched draft-verify lane", refusedCaptureAsk.Message, StringComparison.Ordinal);
+        Assert.Contains("transient scratch", refusedCaptureAsk.Message, StringComparison.Ordinal); // the refusal names what blocks it: headroom this scheduler has not admitted — capture never reached a forward either
+
+        stats = harness.Scheduler.Stats;
+        Assert.Equal(0, stats.SequencesAdmitted);
+        Assert.Equal(0, stats.DraftedDecodeSteps);
+        Assert.Equal(freeBefore, harness.Pool.FreeBlocks);
         Assert.Equal(usedBefore, harness.Pool.UsedBlocks);
 
         // The sequential posture this scheduler does carry still runs on the same request and pool — proof the refusal is posture-specific rather than drafting being switched off.
@@ -564,6 +619,29 @@ public sealed class MtpSchedulerLaneTests : IDisposable
             Assert.Equal(expected[i].FinishReason, actual[i].FinishReason);
             Assert.Equal(expected[i].CompletionTokens, actual[i].CompletionTokens);
             Assert.Equal(expected[i].GeneratedTokens, actual[i].GeneratedTokens); // token-for-token identical whether drafted or not
+        }
+    }
+
+    // Every captured entry compared against its counterpart: the same sampled token at the same position in generation order, its log probability as reported by
+    // LogProbsFor over that step's transformed row (exact value, no band), and the same top-candidate set in the same descending order — including any appended
+    // chosen-token line when it ranked below the window. A lane run under capture reports exactly what an ordinary capturing run would have reported here.
+    private static void AssertLogProbEntriesEqual(IReadOnlyList<TokenLogprob> expected, IReadOnlyList<TokenLogprob> actual)
+    {
+        Assert.Equal(expected.Count, actual.Count); // no extra and no missing captures anywhere on the compared lane
+
+        for (int i = 0; i < expected.Count; i++)
+        {
+            Assert.Equal(expected[i].TokenId, actual[i].TokenId);
+            Assert.Equal(expected[i].LogProb, actual[i].LogProb);
+
+            IReadOnlyList<(int TokenId, double LogProb)> expectedTop = expected[i].TopLogProbs;
+            IReadOnlyList<(int TokenId, double LogProb)> actualTop = actual[i].TopLogProbs;
+            Assert.Equal(expectedTop.Count, actualTop.Count); // the same window of candidates (plus an appended chosen token only when it ranked below that window)
+
+            for (int c = 0; c < expectedTop.Count; c++)
+            {
+                Assert.Equal(expectedTop[c], actualTop[c]); // candidate id and its logprob, in order
+            }
         }
     }
 

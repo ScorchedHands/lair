@@ -305,10 +305,11 @@ public sealed class GenerationScheduler : IDisposable
     /// Admits one request as a host-supplied drafted lane. This is the only way a sequence drafts in this build: the caller supplies the
     /// proposal head and its verify posture per submission through an internal seam, so no config key, served-model posture, or route hands a
     /// scheduler a draft head — every ordinary <see cref="Submit"/> lands on the undrafted path unchanged. The lane is fixed for this pipeline's
-    /// whole run. Three postures are refused here, before any admission slot is taken and with nothing reserved or tallied: batched window
-    /// verification (its scratch blocks sit outside this scheduler's lifetime reservations and per-boundary append arithmetic), logprob capture
-    /// (<see cref="RequestPipeline.SampleFrom"/> and its logprob entries) come from this control plane's own sampling step, which a drafted run replaces
-    /// rather than augments — silently dropping them is not an option either), and a lane with no head. A drafted pipeline advances its own
+    /// whole run. A request asking for logprob capture drafts normally: its per-token entries come from the drafted run's own decoder authority over
+    /// each row it sampled, landing in the same <see cref="RequestPipeline.LogProbEntries"/> an ordinary sampling step fills — captures are produced on
+    /// this lane, not refused or dropped. Two postures are refused here, before any admission slot is taken and with nothing reserved or tallied:
+    /// batched window verification (its scratch blocks sit outside this scheduler's lifetime reservations and per-boundary append arithmetic, which is
+    /// also why that posture stays no-capture until such headroom exists), and a lane with no head. A drafted pipeline advances its own
     /// boundaries one forward at a time instead of riding merged windows; see <see cref="AdvanceDraftedLanes"/>.
     /// </summary>
     /// <exception cref="SchedulerDraftingRefusalException">The posture asked for is not one this scheduler carries — the reason names what blocked it and nothing about the submission was admitted.</exception>
@@ -358,9 +359,8 @@ public sealed class GenerationScheduler : IDisposable
         // does not carry fails the submission outright and leaves no slot, no reservation, no tally, and no sequence state behind, exactly as a
         // refused capacity check does. Batched window verification is one of them: verifying a whole window in one forward spends transient scratch
         // blocks that sit outside this scheduler's lifetime reservations and its per-boundary append arithmetic, so the lane is refused rather than
-        // approximated with extra sequential forwards. Logprob capture is the other: those per-token entries are produced by this control plane's own
-        // sampling step (<see cref="RequestPipeline.SampleFrom"/>), while a drafted run owns every draw of its stream — running drafting anyway would
-        // silently lose captures the request asked for, and feeding logprobs into the drafting seam is not what this build does.
+        // approximated with extra sequential forwards — and it stays no-capture for the same reason until that headroom is admitted here. Logprob
+        // capture on a sequential lane is not refused: the drafted run reports each authoritative sample through its own decoder authority over the row it sampled from (wired in <see cref="RequestPipeline"/>), so asking for captures drafts the sequence rather than silently losing them.
         if (draftLane is not null)
         {
             string subject = _modelName is null ? "this scheduler" : $"model '{_modelName}'";
@@ -368,15 +368,6 @@ public sealed class GenerationScheduler : IDisposable
             if (draftLane.AsksBatchedVerify)
             {
                 throw new SchedulerDraftingRefusalException(DraftLane.RefusalReason(draftLane, _modelName), _modelName);
-            }
-
-            if (request.LogProbTopN is not null)
-            {
-                throw new SchedulerDraftingRefusalException(
-                    $"{subject} refuses logprob capture on a drafted lane: LogProbTopN was set to {request.LogProbTopN.Value}, and those captures " +
-                    "come from this control plane's own per-row sampling step, which the drafted run replaces rather than augments. Submit the " +
-                    "sequence undrafted for its logprob entries, or without logprob capture to draft it.",
-                    _modelName);
             }
 
             DraftHeadDecision eligibility = MtpDraftPolicy.Resolve(_modelName ?? "engine", hasNativeDraftTensors: false, configuredHead: draftLane.Head);

@@ -159,7 +159,7 @@ The sampler order is fixed:
 
 Paths: `src/Lair.Models/Scheduling/RequestPipeline.cs`, `src/Lair.Sampling/Sampler.cs`.
 
-The same transition has one variant, reachable only through an internal seam: a pipeline admitted with a host-supplied draft head samples this first token through its own `SpeculativeDecoder` over that sequence's prefill logits row instead of the control plane's per-row sampling step, so the run's single seeded sampler owns every draw it takes — and logprob capture is refused at admission for such a submission rather than silently producing no entries. See [sampling-and-drafting.md](./sampling-and-drafting.md) ("Drafted lanes through the scheduler") for the refusal semantics; served routes never take this path, because nothing in configuration or on the wire supplies a draft head.
+The same transition has one variant, reachable only through an internal seam: a pipeline admitted with a host-supplied draft head samples this first token through its own `SpeculativeDecoder` over that sequence's prefill logits row instead of the control plane's per-row sampling step, so the run's single seeded sampler owns every draw it takes — and when the request asked for logprob capture, that decoder reports each authoritative sample from its own transformed row into the same pipeline capture list this sampling step would have filled. Batched window verification is refused at admission (its scratch blocks sit outside this scheduler's reservations), and that posture carries no capture seam either. See [sampling-and-drafting.md](./sampling-and-drafting.md) ("Drafted lanes through the scheduler") for lane semantics and refusal wording; served routes never take this path, because nothing in configuration or on the wire supplies a draft head.
 
 ### 9. Decode batching and continuous advancement
 
@@ -284,7 +284,7 @@ flowchart TD
 | Concurrency full with queue disabled | Scheduler concurrency gate refuses admission naming quota; no pipeline advancement starts for the rejected request. |
 | Queue wait timeout or capacity revalidation failure | Waiting submissions can still be refused after wake because waiting reserves nothing: KV blocks and budgets are not consumed by unadmitted requests. |
 | Context/token-budget over-limit | Admission-side validation rejects before engine advancement consumes shared prefix adoption slots, prefill windows, decode steps, or token budget counters for that request. |
-| Drafted submission this scheduler cannot carry (batched verify posture, logprob capture, absent head, prompt plus ceiling past max context) | `SchedulerDraftingRefusalException` from the internal drafting seam before an admission slot is taken: no pipeline, pool window, tally, or forward advances for it. No served route reaches this boundary — nothing in configuration supplies a draft head. |
+| Drafted submission this scheduler cannot carry (batched verify posture — refused by its scratch-headroom reason and left no-capture until such headroom exists — absent head, prompt plus ceiling past max context) | `SchedulerDraftingRefusalException` from the internal drafting seam before an admission slot is taken: no pipeline, pool window, tally, or forward advances for it. Logprob capture on a sequential drafted lane is carried rather than refused: its entries come from that run's own decoder authority (`RequestPipeline.cs`, `src/Lair.Models/Engine/SpeculativeDecoder.cs`). No served route reaches this boundary — nothing in configuration supplies a draft head. |
 
 ## Related lifecycle notes
 

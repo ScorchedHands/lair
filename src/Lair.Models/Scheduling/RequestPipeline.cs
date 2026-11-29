@@ -76,10 +76,15 @@ internal sealed class RequestPipeline
         {
             // A drafted pipeline carries its whole run in one decoder: that object's seeded sampler, transform authority, and history are the
             // only source of this sequence's draws from here on. The control plane's own Sampler stays unused for it, so no second RNG stream can
-            // interleave with the drafted stream — which is what makes a drafted run's decisions one-for-one identical to the same request
-            // stepping undrafted, and why logprob capture (whose entries come from SampleFrom) cannot ride this lane.
+            // interleave with the drafted stream — which is what makes a drafted run's decisions one-for-one identical to the same request stepping
+            // undrafted. Logprob capture rides that single authority rather than this pipeline's sampling step: when the request asked for captures,
+            // each authoritative sample hands its entry over from the exact row the decoder sampled it from, landing in this pipeline's own
+            // LogProbEntries exactly as an ordinary run's entries do — one list, one order, no second sampler. A drafted request without capture keeps
+            // the plain construction and evaluates nothing logprob-shaped at all.
             DraftLane = draftLane;
-            Drafter = new SpeculativeDecoder(request.Sampling, draftLane.Head, vocabSizeForHead);
+            Drafter = request.LogProbTopN is int topN
+                ? new SpeculativeDecoder(request.Sampling, draftLane.Head, vocabSizeForHead, entry => LogProbEntries.Add(entry), topN)
+                : new SpeculativeDecoder(request.Sampling, draftLane.Head, vocabSizeForHead);
         }
     }
 
@@ -102,7 +107,7 @@ internal sealed class RequestPipeline
     /// <summary>The drafting lane this pipeline advances with — its host-supplied head and verify posture — or null when every one of its boundaries is an ordinary decode step. Fixed at admission: swapping heads mid-run would move what this sequence's sampler saw.</summary>
     public DraftLane? DraftLane { get; }
 
-    /// <summary>This drafted run's single sampling authority, built once from the request's own sampling params and holding one seeded sampler for its whole stream. Null for a pipeline with no lane — such a pipeline keeps this control plane's <see cref="Sampler"/> and per-row <see cref="SampleFrom"/> authority.</summary>
+    /// <summary>This drafted run's single sampling authority, built once from the request's own sampling params and holding one seeded sampler for its whole stream. When the request asked for logprob capture, that decoder hands each authoritative sample's entry to this pipeline's <see cref="LogProbEntries"/> over the row it sampled from. Null for a pipeline with no lane — such a pipeline keeps this control plane's <see cref="Sampler"/> and per-row <see cref="SampleFrom"/> authority.</summary>
     public SpeculativeDecoder? Drafter { get; }
 
     /// <summary>True while this pipeline advances as a drafted lane. This is what keeps it out of merged step composition entirely: its boundaries run one forward at a time on the scheduler thread instead of riding a batched window.</summary>
