@@ -1,0 +1,31 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>Bidirectional attention accumulator vectorization - local attribution</title>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4"></script>
+<style>
+  body { font-family: "Segoe UI", sans-serif; margin: 2rem auto; max-width: 1080px; color: #1c1c1c; }
+  h1 { font-size: 1.45rem; } h2 { font-size: 1.1rem; margin-top: 2.2rem; }
+  .note { color: #444; font-size: 0.9rem; max-width: 86ch; }
+  canvas { max-width: 1020px; }
+</style>
+</head>
+<body>
+<h1>Bidirectional attention accumulator vectorization - local attribution, 2026-11-29T05:29:51Z</h1>
+<p class='note'>Posture: dev host i9-13900K, Windows 11 Pro build 26300, .NET SDK 10.0.403, AVX2, CPU-only arms. Fixtures: SmolLM F16 threads=1/8; Gemma Q3_K_S threads=1; Llama-3.2 Q8_0 threads=4. Arms are bit-for-bit identical between engine vectorized and pre-change scalar twin.</p>
+<p class='note'>Window-level percentages in <code>summary.md</code> are derived from measured substage medians; this HTML chart plots the directly measured attention-kernel arms only.</p>
+<h2>Attention kernel arm medians</h2>
+<canvas id="armBars" height="380"></canvas>
+<p class='note'>Engine vectorized versus scalar twin, per fixture/shape/length. Raw sample lists remain in the committed <code>.txt</code> logs.</p>
+<h2>Measured attention-kernel delta percent</h2>
+<canvas id="deltaBars" height="380"></canvas>
+<p class='note'>Negative values mean the vectorized engine arm is faster than the scalar twin.</p>
+<script>
+new Chart(document.getElementById("armBars"), {"type":"bar","data":{"labels":["SmolLM-135M-Instruct-F16 full_uncapped/64","SmolLM-135M-Instruct-F16 capped_full/64","SmolLM-135M-Instruct-F16 windowed_capped_w64/64","SmolLM-135M-Instruct-F16 full_uncapped/128","SmolLM-135M-Instruct-F16 capped_full/128","SmolLM-135M-Instruct-F16 windowed_capped_w128/128","SmolLM-135M-Instruct-F16 full_uncapped/256","SmolLM-135M-Instruct-F16 capped_full/256","SmolLM-135M-Instruct-F16 windowed_capped_w256/256","SmolLM-135M-Instruct-F16 full_uncapped/256","SmolLM-135M-Instruct-F16 capped_full/256","SmolLM-135M-Instruct-F16 windowed_capped_w256/256","gemma-3-1b-it-Q3_K_S full_uncapped/64","gemma-3-1b-it-Q3_K_S capped_full/64","gemma-3-1b-it-Q3_K_S windowed_capped_w64/64","gemma-3-1b-it-Q3_K_S full_uncapped/256","gemma-3-1b-it-Q3_K_S capped_full/256","gemma-3-1b-it-Q3_K_S windowed_capped_w256/256","Llama-3.2-1B-Instruct-Q8_0 full_uncapped/64","Llama-3.2-1B-Instruct-Q8_0 capped_full/64","Llama-3.2-1B-Instruct-Q8_0 windowed_capped_w64/64","Llama-3.2-1B-Instruct-Q8_0 full_uncapped/192","Llama-3.2-1B-Instruct-Q8_0 capped_full/192","Llama-3.2-1B-Instruct-Q8_0 windowed_capped_w192/192"],"datasets":[{"label":"engine vectorized med_ms","data":[0.1257,0.1796,0.1681,0.244,0.3605,0.3553,0.4963,0.7574,0.7587,0.5222,0.7892,0.768,0.1953,0.219,0.2165,0.9888,0.9381,0.8578,0.7636,1.1789,1.1378,2.2102,3.0169,4.5619],"backgroundColor":"#2a7f62"},{"label":"scalar twin med_ms","data":[0.4084,0.4353,0.3393,0.6017,0.6595,0.6518,1.1439,1.8399,1.4638,1.2358,1.575,1.6905,0.5972,0.492,0.4413,1.8588,1.8624,1.7076,1.7557,2.1935,1.8832,4.661,5.3993,7.7616],"backgroundColor":"#9aa5b1"}]},"options":{"scales":{"y":{"title":{"display":true,"text":"attention kernel median ms per call"},"beginAtZero":true}},"plugins":{"legend":{"position":"bottom"}}}});
+new Chart(document.getElementById("deltaBars"), {"type":"bar","data":{"labels":["SmolLM-135M-Instruct-F16 full_uncapped/64","SmolLM-135M-Instruct-F16 capped_full/64","SmolLM-135M-Instruct-F16 windowed_capped_w64/64","SmolLM-135M-Instruct-F16 full_uncapped/128","SmolLM-135M-Instruct-F16 capped_full/128","SmolLM-135M-Instruct-F16 windowed_capped_w128/128","SmolLM-135M-Instruct-F16 full_uncapped/256","SmolLM-135M-Instruct-F16 capped_full/256","SmolLM-135M-Instruct-F16 windowed_capped_w256/256","SmolLM-135M-Instruct-F16 full_uncapped/256","SmolLM-135M-Instruct-F16 capped_full/256","SmolLM-135M-Instruct-F16 windowed_capped_w256/256","gemma-3-1b-it-Q3_K_S full_uncapped/64","gemma-3-1b-it-Q3_K_S capped_full/64","gemma-3-1b-it-Q3_K_S windowed_capped_w64/64","gemma-3-1b-it-Q3_K_S full_uncapped/256","gemma-3-1b-it-Q3_K_S capped_full/256","gemma-3-1b-it-Q3_K_S windowed_capped_w256/256","Llama-3.2-1B-Instruct-Q8_0 full_uncapped/64","Llama-3.2-1B-Instruct-Q8_0 capped_full/64","Llama-3.2-1B-Instruct-Q8_0 windowed_capped_w64/64","Llama-3.2-1B-Instruct-Q8_0 full_uncapped/192","Llama-3.2-1B-Instruct-Q8_0 capped_full/192","Llama-3.2-1B-Instruct-Q8_0 windowed_capped_w192/192"],"datasets":[{"label":"engine vs scalar delta_pct","data":[-69.22,-58.74,-50.46,-59.45,-45.34,-45.49,-56.61,-58.83,-48.17,-57.74,-49.89,-54.57,-67.3,-55.49,-50.94,-46.8,-49.63,-49.77,-56.51,-46.25,-39.58,-52.58,-44.12,-41.22],"backgroundColor":"#3b6fb6"}]},"options":{"scales":{"y":{"title":{"display":true,"text":"delta percent (negative is faster)"},"beginAtZero":false}},"plugins":{"legend":{"position":"bottom"}}}});
+</script>
+<h2>Verdict</h2>
+<p class='note'>Promotion-worthy on this dev host for the local merge: bit-identical internal attention accumulator vectorization, measured reductions in that path across non-Qwen F16/Q3_K_S/Q8_0 fixtures, and green gates including 154/154 parity. No cross-host Xeon claim is made from this report.</p>
+</body>
+</html>

@@ -1,4 +1,4 @@
-Scope: CPU ISA dispatch, GEMV/GEMM/tiled prefill shape, grid staging and prefetch for i-quants, shared-input fusion seams, gather kernels, worker-pool participation, core-set/NUMA placement behavior, kernel tuning knobs, and the refusals each posture takes. As of 2026-11-28 this reflects implemented CPU-kernel behavior under `src/` only; planned surfaces are not described as current.
+Scope: CPU ISA dispatch, GEMV/GEMM/tiled prefill shape, grid staging and prefetch for i-quants, shared-input fusion seams, attention accumulator lanes on the forward side, gather kernels, worker-pool participation, core-set/NUMA placement behavior, kernel tuning knobs, and the refusals each posture takes. As of 2026-11-29 this reflects implemented CPU-kernel behavior under `src/` only; planned surfaces are not described as current.
 
 # CPU kernels
 
@@ -221,6 +221,41 @@ classDiagram
 ```
 
 All fusion routes preserve bit identity by construction: they reuse the same ascending chunk order, operand association, scalar-tail handling, and row-block partitioning as independent calls. Pair/triple batch fusion excludes Q8_K i-quants because those formats stay on integer-dot activation staging rather than float scratch batching (`src/Lair.Backends.Cpu/CpuBackend+FusedPair.cs`, `CpuBackend+FusedTriple.cs`). Single-vector shared-input GEMV does not exclude them: it shares one quantized activation only when a selected matrix needs Q8_K and otherwise uses each format's ordinary row evaluator (`src/Lair.Backends.Cpu/CpuBackend+SharedInputGemv.cs`).
+
+## Attention accumulator lanes on the CPU forward side
+
+The softmax machinery that wraps attention scores runs model-side rather than backend-side: every float attention kernel in `src/Lair.Models/Engine/LayerOps.cs` folds its rescale-on-new-max and final normalization through `ScaleAccumulator(Span<float>, float)` (`LayerOps.cs:475`) and each position's weighted V add through `AccumulateWeighted(Span<float>, ReadOnlySpan<float>, float)` (`LayerOps.cs:511`). Both dispatch on the same ISA probe every other CPU kernel uses — eight lanes at a time with `Avx.Multiply` / `Avx.Add` on an AVX2 host, one element at a time otherwise — and both keep a scalar tail past the last whole 8-lane group so a head dimension that is not a multiple of 8 stays exact. The weighted add deliberately keeps the scalar loop's two roundings (`Avx.Multiply` then `Avx.Add`) instead of `Fma.MultiplyAdd`, which rounds once and can land on different bits; this is also why these passes do not call any backend FMA axpy. Nothing selects this shape: there is no tuning key, seam or posture behind it, and a host without AVX2 runs the helpers' scalar path rather than refusing anything.
+
+| Kernel | Accumulator calls (`src/Lair.Models/Engine/LayerOps.cs`) | Role today |
+|---|---|---|
+| `CausalAttention` | rescale `:663`, weighted V add `:672`, normalization `:680` | decode-side attention at the current position. |
+| `CausalAttentionTiledRows` | rescale `:961`, weighted V add `:970`, normalization `:990` | window-sized causal walk over staged rows. |
+| `BidirectionalAttention` | rescale `:1115`, weighted V add `:1125`, normalization `:1130` | encoder-side attention used by `/v1/embeddings` forwards ([request-lifecycle.md](request-lifecycle.md) owns the route); this kernel previously ran all three passes as plain per-element loops while its causal siblings already shared the seam. |
+
+```mermaid
+flowchart LR
+  D[score batch: q·k × attnScale, softcap when positive] --> M{new running max?}
+  M -- yes --> RS["ScaleAccumulator(outHead, rescale)"]
+  M -- no --> AW
+  RS --> AW["AccumulateWeighted(outHead, vt, weight)"]
+  AW --> P[advance to next position in the resolved BlockSelection]
+  P --> N["after final position: ScaleAccumulator(outHead, invSum)"]
+```
+
+Only the accumulator fold moved onto these lanes. The score path, grouped-query mapping (head → kv-head), windowed range narrowing before the online max, and `SequenceKv.SelectRangeRead` / `SelectCausalRead` block-selection reads are untouched semantics; a bidirectional walk over `[0, p]` with `fromPosition == 0` lands bit-for-bit where `CausalAttention` at position `p` leaves it, which is what lets chunk boundaries be checked against the causal kernels.
+
+Bit identity is asserted on raw bits rather than tolerance: `tests/Lair.Tests/BidirectionalAttentionKernelTests.cs` (Category `Kernel`) compares each bidirectional shape — full-range, softcapped, block-local and windowed spans across head dimensions with ragged tails such as 9, plus grouped-query mappings — against a scalar twin reproducing the pre-change operation order, cross-checks identical ranges bit-for-bit against `CausalAttention`, and runs one dense lane over the pinned unquantized fixture `models/SmolLM-135M-Instruct-F16.gguf` asserting its dense posture (`QuantFormat.F16` present, `QuantFormat.Q4_K` absent). Parity goldens stay untouched because no route a default posture selects changed.
+
+Measured effect on the bidirectional side (posture: 13th Gen Intel Core i9-13900K AVX2 host, .NET SDK 10.0.403, CPU-only arms, `Lair.Bench encoder-attention` interleaving this build's kernel against a bench-local scalar twin with a bit-parity guard on every group; committed artifact `reports/2026-11-29T05-29-51Z-optimize-bidirectional-accumulator-local/summary.md`, raw sample lists in that directory):
+
+| Fixture (non-Qwen2, none Q4_K_M) | threads | shape / length | engine med_ms | scalar-twin med_ms | delta_pct |
+|---|---|---|---|---|---|
+| `models/SmolLM-135M-Instruct-F16.gguf` (headDim 64, heads 9 / kvHeads 3) | 1 | full uncapped @256 | **0.4963** | **1.1439** | −56.6% |
+| `models/SmolLM-135M-Instruct-F16.gguf` | 8 | full uncapped @256 | **0.5222** | **1.2358** | −57.7% |
+| `models/gemma-3-1b-it-Q3_K_S.gguf` (headDim 256, heads 4 / kvHeads 1) | 1 | full uncapped @256 | **0.9888** | **1.8588** | −46.8% |
+| `models/Llama-3.2-1B-Instruct-Q8_0.gguf` (headDim 64, heads 32 / kvHeads 8) | 4 | full uncapped @192 | **2.2102** | **4.6610** | −52.6% |
+
+Across all measured shapes on those three fixtures the accumulator walk runs −40% to −67% per attention call with arms fully separated except one noise-overlapped group (Llama Q8_0 threads=4 capped-full @64); window-level shares quoted in that report are derived from these measured substage medians, and no cross-host claim is made from this dev box.
 
 ## Gather kernels for sparse FFN slabs
 

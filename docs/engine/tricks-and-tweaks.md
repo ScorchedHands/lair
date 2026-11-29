@@ -1,6 +1,6 @@
 # Tricks and tweaks
 
-Scope: the hot-path techniques this build actually runs, each with the wall it solves, where it lives in `src/`, what a committed measurement says about it (with posture), and its status today — default behavior, internal pin, or unpromoted candidate. As of 2026-11-28. Kernel mechanics are owned by [cpu-kernels](cpu-kernels.md); this page catalogizes *why* each technique exists and where the evidence sits.
+Scope: the hot-path techniques this build actually runs, each with the wall it solves, where it lives in `src/`, what a committed measurement says about it (with posture), and its status today — default behavior, internal pin, or unpromoted candidate. As of 2026-11-29. Kernel mechanics are owned by [cpu-kernels](cpu-kernels.md); this page catalogizes *why* each technique exists and where the evidence sits.
 
 ```mermaid
 flowchart TB
@@ -245,6 +245,27 @@ The table is authoritative if a renderer lacks `xychart-beta`. Peak working set 
 ## 10. Honest refusals that double as tweaks
 
 Several "tweaks" are decisions to *not* do something, kept visible: no mlock/prefaulting (entry 1); no synthetic stand-in for real-file or idle-GPU measurement ([measurement-harnesses](measurement-harnesses.md) refusal table); no Q5_K CPU blocked matmul invented to satisfy a capability test — when Q6_K gained one, the refusal lanes were re-pinned to Q5_K instead (`reports/2026-11-25T16-11-55Z-optimize-prefill-q6k-gemm/summary.md`); and per-element cost premises that miss (IQ3_XXS at ≈2.3×) are recorded as misses rather than smoothed into assertions. Each refusal names its key or substrate, which is what lets a later measurement reopen the question without re-deriving posture from scratch.
+
+## 11. Attention accumulator lanes: the encoder kernel joins its causal siblings' shared seam
+
+**Wall.** Encoder-side attention carried its own per-element rescale / weighted-V-add / normalization loops while both causal attention kernels already folded those same passes through AVX2 helpers, so one substage of `/v1/embeddings` forwards paid scalar-loop cost for a question the decode path had answered long ago.
+
+**Technique.** `LayerOps.ScaleAccumulator` and `LayerOps.AccumulateWeighted` (`src/Lair.Models/Engine/LayerOps.cs:475`, `:511`) now run all three float attention kernels — `CausalAttention`, `CausalAttentionTiledRows`, `BidirectionalAttention`. Eight lanes at a time with a scalar tail past the last whole group, and `Avx.Multiply` followed by `Avx.Add` rather than `Fma.MultiplyAdd` so each add keeps its two roundings exactly like the loop it replaces. Nothing routes this: no tuning key, seam or posture selects it, and a non-AVX2 host takes the helpers' scalar path instead of refusing. Mechanics belong to [cpu-kernels](cpu-kernels.md) "Attention accumulator lanes on the CPU forward side".
+
+**Measured effect.** `Lair.Bench encoder-attention` interleaves this build's bidirectional kernel against a bench-local scalar twin of that kernel as it stood before its accumulator loops were vectorized, with one untimed parity pass and two settle passes per shape ahead of rotated timed rounds (`bench/Lair.Bench/EncoderAttentionBench.cs`; posture: 13th Gen Intel Core i9-13900K AVX2 host, .NET SDK 10.0.403). Committed attribution `reports/2026-11-29T05-29-51Z-optimize-bidirectional-accumulator-local` reports every group `bit_parity=bit_identical`, and per-call medians lower by −40% to −67% across full-range, softcapped and windowed shapes on three pinned non-Qwen2 fixtures. Representative uncapped med_ms engine vs twin (lower better):
+
+```mermaid
+xychart-beta
+  title "bidirectional attention accumulator: engine vs pre-change scalar twin"
+  x-axis ["SmolLM F16 t1", "SmolLM F16 t8", "gemma3 Q3_K_S t1", "Llama-3.2 Q8_0 t4"]
+  y-axis "med_ms per attention call" 0 --> 5
+  bar [0.4963,0.5222,0.9888,2.2102]
+  line [1.1439,1.2358,1.8588,4.6610]
+```
+
+Bar = this build's kernel; line = scalar twin; lengths 256 for the first three shapes and 192 for Llama Q8_0 threads=4 (headDim 64 / headDim 256 as printed in each posture line). The table is authoritative if a renderer lacks `xychart-beta`: SmolLM F16 **0.4963** vs **1.1439** (threads=1) and **0.5222** vs **1.2358** (threads=8), gemma-3 1B Q3_K_S **0.9888** vs **1.8588**, Llama-3.2 1B Q8_0 **2.2102** vs **4.6610**. Whole-encode wall medians and the derived window-share arithmetic for those fixtures live in `reports/2026-11-29T05-29-51Z-optimize-bidirectional-accumulator-local/summary.md`; that report states its window percentages as derived from measured substages rather than measured before-build windows, and no Xeon-host number is claimed here.
+
+**Status.** Default behavior on every float attention kernel — landed with this build's evidence rather than pinned behind a seam: tolerance-free by construction (`tests/Lair.Tests/BidirectionalAttentionKernelTests.cs`, 200 cases including causal-kernel bit cross-checks, ragged head dimensions and one dense F16 fixture lane), Parity stays 154/154 because no route selection changed. A target-host re-run would be needed before quoting these numbers beside Xeon posture claims.
 
 ## See also
 

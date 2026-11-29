@@ -1012,7 +1012,9 @@ internal static class LayerOps
     /// lets chunk boundaries be verified against the causal decode kernels bit-for-bit; with a positive window it is
     /// identical to that kernel's own narrowed range at the same query under the same window. Each query's resolved
     /// range becomes a <see cref="BlockSelection"/> from <see cref="SequenceKv.SelectRangeRead"/>, and its reads walk only
-    /// that selection's blocks — positions outside it are never addressed, exactly as in the causal path.
+    /// that selection's blocks — positions outside it are never addressed, exactly as in the causal path. The accumulator
+    /// side of this walk is the shared seam every attention kernel uses: <see cref="ScaleAccumulator"/> for the rescale on a new max and the final
+    /// normalization, <see cref="AccumulateWeighted"/> for each position's weighted V add — eight lanes at a time with a scalar tail past the last whole group, so a head dimension that is not a multiple of 8 stays exact and this pass lands bit-for-bit on the causal kernels over an identical range.
     /// </summary>
     internal static void BidirectionalAttention(
         IBackend backend,
@@ -1110,10 +1112,7 @@ internal static class LayerOps
                                 float rescale = MathF.Exp(runningMax - score);
                                 sumExp *= rescale;
 
-                                for (int j = 0; j < headDim; j++)
-                                {
-                                    outHead[j] *= rescale;
-                                }
+                                ScaleAccumulator(outHead, rescale);
                             }
 
                             runningMax = score;
@@ -1123,18 +1122,12 @@ internal static class LayerOps
                         sumExp += weight;
 
                         ReadOnlySpan<float> vt = kv.ReadV(read, t, layer).Slice(kvHead * headDim, headDim);
-                        for (int j = 0; j < headDim; j++)
-                        {
-                            outHead[j] += weight * vt[j];
-                        }
+                        AccumulateWeighted(outHead, vt, weight);
                     }
                 }
 
                 float invSum = 1f / sumExp; // >= 1 because the max term contributes exp(0)
-                for (int j = 0; j < headDim; j++)
-                {
-                    outHead[j] *= invSum;
-                }
+                ScaleAccumulator(outHead, invSum);
             }
         }
     }

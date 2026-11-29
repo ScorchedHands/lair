@@ -1,0 +1,1091 @@
+{
+  "schema_version": "encoder-attention-report/v1",
+  "report_utc": "2026-11-29T05:29:51Z",
+  "measurement_tool": "Lair.Bench encoder-attention",
+  "change": "BidirectionalAttention accumulator vectorization through ScaleAccumulator/AccumulateWeighted with scalar tails; no FMA.",
+  "verdict": "promotion-worthy on this dev host for local merge; bit-for-bit parity, measured attention-path reductions, green gates; window-level shares are derived from substage medians rather than separate before-build windows.",
+  "source_logs": [
+    "smollm-f16-t1.txt",
+    "smollm-f16-t8.txt",
+    "gemma3-q3ks-t1.txt",
+    "llama32-q8-t4.txt"
+  ],
+  "fixtures": [
+    {
+      "log_file": "smollm-f16-t1.txt",
+      "fixture": "C:\\\\source\\\\gitlab.scorchedhands.com\\\\personal\\\\LAIR\\\\models\\\\SmolLM-135M-Instruct-F16.gguf",
+      "size_bytes": 270885792,
+      "arch": "llama",
+      "layers": 30,
+      "hidden": 576,
+      "heads": 9,
+      "kv_heads": 3,
+      "head_dim": 64,
+      "profile_softcap": 0.0,
+      "threads": 1,
+      "avx2": true,
+      "chunk": 8,
+      "block_tokens": 16,
+      "lengths": [
+        64,
+        128,
+        256
+      ],
+      "reps": 3,
+      "encode_wall": [
+        {
+          "group": "encode_wall",
+          "length": 64,
+          "med_ms": 813.952,
+          "min_ms": 759.579,
+          "max_ms": 872.433,
+          "stddev_ms": 56.439,
+          "band_pct": 13.86,
+          "samples": [
+            872.433,
+            813.952,
+            759.579
+          ]
+        },
+        {
+          "group": "encode_wall",
+          "length": 128,
+          "med_ms": 1706.628,
+          "min_ms": 1681.345,
+          "max_ms": 1723.784,
+          "stddev_ms": 21.349,
+          "band_pct": 2.49,
+          "samples": [
+            1681.345,
+            1706.628,
+            1723.784
+          ]
+        },
+        {
+          "group": "encode_wall",
+          "length": 256,
+          "med_ms": 3591.958,
+          "min_ms": 3471.25,
+          "max_ms": 3607.727,
+          "stddev_ms": 74.661,
+          "band_pct": 3.8,
+          "samples": [
+            3607.727,
+            3471.25,
+            3591.958
+          ]
+        }
+      ],
+      "attention_groups": [
+        {
+          "shape": "full_uncapped",
+          "length": 64,
+          "layer": 29,
+          "softcap": 0.0,
+          "window": 0,
+          "bit_parity": "bit_identical",
+          "delta_pct": -69.22,
+          "separation": "full",
+          "arms": {
+            "engine_vectorized": {
+              "med_ms": 0.1257,
+              "min_ms": 0.1235,
+              "max_ms": 0.1281,
+              "stddev_ms": 0.0023,
+              "band_pct": 3.66,
+              "samples": [
+                0.1235,
+                0.1281,
+                0.1257
+              ]
+            },
+            "scalar_twin": {
+              "med_ms": 0.4084,
+              "min_ms": 0.3039,
+              "max_ms": 0.5211,
+              "stddev_ms": 0.1086,
+              "band_pct": 53.18,
+              "samples": [
+                0.3039,
+                0.4084,
+                0.5211
+              ]
+            }
+          }
+        },
+        {
+          "shape": "capped_full",
+          "length": 64,
+          "layer": 29,
+          "softcap": 50.0,
+          "window": 0,
+          "bit_parity": "bit_identical",
+          "delta_pct": -58.74,
+          "separation": "full",
+          "arms": {
+            "engine_vectorized": {
+              "med_ms": 0.1796,
+              "min_ms": 0.1796,
+              "max_ms": 0.1802,
+              "stddev_ms": 0.0003,
+              "band_pct": 0.33,
+              "samples": [
+                0.1796,
+                0.1802,
+                0.1796
+              ]
+            },
+            "scalar_twin": {
+              "med_ms": 0.4353,
+              "min_ms": 0.4287,
+              "max_ms": 0.437,
+              "stddev_ms": 0.0044,
+              "band_pct": 1.91,
+              "samples": [
+                0.437,
+                0.4287,
+                0.4353
+              ]
+            }
+          }
+        },
+        {
+          "shape": "windowed_capped_w64",
+          "length": 64,
+          "layer": 29,
+          "softcap": 50.0,
+          "window": 64,
+          "bit_parity": "bit_identical",
+          "delta_pct": -50.46,
+          "separation": "full",
+          "arms": {
+            "engine_vectorized": {
+              "med_ms": 0.1681,
+              "min_ms": 0.168,
+              "max_ms": 0.1684,
+              "stddev_ms": 0.0002,
+              "band_pct": 0.24,
+              "samples": [
+                0.168,
+                0.1684,
+                0.1681
+              ]
+            },
+            "scalar_twin": {
+              "med_ms": 0.3393,
+              "min_ms": 0.3383,
+              "max_ms": 0.3439,
+              "stddev_ms": 0.003,
+              "band_pct": 1.65,
+              "samples": [
+                0.3439,
+                0.3393,
+                0.3383
+              ]
+            }
+          }
+        },
+        {
+          "shape": "full_uncapped",
+          "length": 128,
+          "layer": 29,
+          "softcap": 0.0,
+          "window": 0,
+          "bit_parity": "bit_identical",
+          "delta_pct": -59.45,
+          "separation": "full",
+          "arms": {
+            "engine_vectorized": {
+              "med_ms": 0.244,
+              "min_ms": 0.2424,
+              "max_ms": 0.2468,
+              "stddev_ms": 0.0022,
+              "band_pct": 1.8,
+              "samples": [
+                0.2424,
+                0.244,
+                0.2468
+              ]
+            },
+            "scalar_twin": {
+              "med_ms": 0.6017,
+              "min_ms": 0.5808,
+              "max_ms": 0.7141,
+              "stddev_ms": 0.0717,
+              "band_pct": 22.15,
+              "samples": [
+                0.5808,
+                0.6017,
+                0.7141
+              ]
+            }
+          }
+        },
+        {
+          "shape": "capped_full",
+          "length": 128,
+          "layer": 29,
+          "softcap": 50.0,
+          "window": 0,
+          "bit_parity": "bit_identical",
+          "delta_pct": -45.34,
+          "separation": "full",
+          "arms": {
+            "engine_vectorized": {
+              "med_ms": 0.3605,
+              "min_ms": 0.3523,
+              "max_ms": 0.3641,
+              "stddev_ms": 0.006,
+              "band_pct": 3.27,
+              "samples": [
+                0.3641,
+                0.3523,
+                0.3605
+              ]
+            },
+            "scalar_twin": {
+              "med_ms": 0.6595,
+              "min_ms": 0.649,
+              "max_ms": 0.6773,
+              "stddev_ms": 0.0143,
+              "band_pct": 4.29,
+              "samples": [
+                0.6773,
+                0.649,
+                0.6595
+              ]
+            }
+          }
+        },
+        {
+          "shape": "windowed_capped_w128",
+          "length": 128,
+          "layer": 29,
+          "softcap": 50.0,
+          "window": 128,
+          "bit_parity": "bit_identical",
+          "delta_pct": -45.49,
+          "separation": "full",
+          "arms": {
+            "engine_vectorized": {
+              "med_ms": 0.3553,
+              "min_ms": 0.346,
+              "max_ms": 0.4945,
+              "stddev_ms": 0.0832,
+              "band_pct": 41.8,
+              "samples": [
+                0.346,
+                0.4945,
+                0.3553
+              ]
+            },
+            "scalar_twin": {
+              "med_ms": 0.6518,
+              "min_ms": 0.6475,
+              "max_ms": 0.6837,
+              "stddev_ms": 0.0198,
+              "band_pct": 5.55,
+              "samples": [
+                0.6518,
+                0.6475,
+                0.6837
+              ]
+            }
+          }
+        },
+        {
+          "shape": "full_uncapped",
+          "length": 256,
+          "layer": 29,
+          "softcap": 0.0,
+          "window": 0,
+          "bit_parity": "bit_identical",
+          "delta_pct": -56.61,
+          "separation": "full",
+          "arms": {
+            "engine_vectorized": {
+              "med_ms": 0.4963,
+              "min_ms": 0.4859,
+              "max_ms": 0.5447,
+              "stddev_ms": 0.0314,
+              "band_pct": 11.85,
+              "samples": [
+                0.5447,
+                0.4859,
+                0.4963
+              ]
+            },
+            "scalar_twin": {
+              "med_ms": 1.1439,
+              "min_ms": 1.1226,
+              "max_ms": 1.9816,
+              "stddev_ms": 0.4899,
+              "band_pct": 75.09,
+              "samples": [
+                1.1226,
+                1.1439,
+                1.9816
+              ]
+            }
+          }
+        },
+        {
+          "shape": "capped_full",
+          "length": 256,
+          "layer": 29,
+          "softcap": 50.0,
+          "window": 0,
+          "bit_parity": "bit_identical",
+          "delta_pct": -58.83,
+          "separation": "full",
+          "arms": {
+            "engine_vectorized": {
+              "med_ms": 0.7574,
+              "min_ms": 0.7104,
+              "max_ms": 0.8844,
+              "stddev_ms": 0.09,
+              "band_pct": 22.97,
+              "samples": [
+                0.7104,
+                0.7574,
+                0.8844
+              ]
+            },
+            "scalar_twin": {
+              "med_ms": 1.8399,
+              "min_ms": 1.7897,
+              "max_ms": 1.8459,
+              "stddev_ms": 0.0309,
+              "band_pct": 3.05,
+              "samples": [
+                1.8399,
+                1.7897,
+                1.8459
+              ]
+            }
+          }
+        },
+        {
+          "shape": "windowed_capped_w256",
+          "length": 256,
+          "layer": 29,
+          "softcap": 50.0,
+          "window": 256,
+          "bit_parity": "bit_identical",
+          "delta_pct": -48.17,
+          "separation": "full",
+          "arms": {
+            "engine_vectorized": {
+              "med_ms": 0.7587,
+              "min_ms": 0.7423,
+              "max_ms": 0.768,
+              "stddev_ms": 0.013,
+              "band_pct": 3.39,
+              "samples": [
+                0.7587,
+                0.7423,
+                0.768
+              ]
+            },
+            "scalar_twin": {
+              "med_ms": 1.4638,
+              "min_ms": 1.3989,
+              "max_ms": 1.6495,
+              "stddev_ms": 0.1301,
+              "band_pct": 17.12,
+              "samples": [
+                1.3989,
+                1.6495,
+                1.4638
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "log_file": "smollm-f16-t8.txt",
+      "fixture": "C:\\\\source\\\\gitlab.scorchedhands.com\\\\personal\\\\LAIR\\\\models\\\\SmolLM-135M-Instruct-F16.gguf",
+      "size_bytes": 270885792,
+      "arch": "llama",
+      "layers": 30,
+      "hidden": 576,
+      "heads": 9,
+      "kv_heads": 3,
+      "head_dim": 64,
+      "profile_softcap": 0.0,
+      "threads": 8,
+      "avx2": true,
+      "chunk": 8,
+      "block_tokens": 16,
+      "lengths": [
+        256
+      ],
+      "reps": 3,
+      "encode_wall": [
+        {
+          "group": "encode_wall",
+          "length": 256,
+          "med_ms": 1845.056,
+          "min_ms": 1834.407,
+          "max_ms": 1854.014,
+          "stddev_ms": 9.816,
+          "band_pct": 1.06,
+          "samples": [
+            1854.014,
+            1834.407,
+            1845.056
+          ]
+        }
+      ],
+      "attention_groups": [
+        {
+          "shape": "full_uncapped",
+          "length": 256,
+          "layer": 29,
+          "softcap": 0.0,
+          "window": 0,
+          "bit_parity": "bit_identical",
+          "delta_pct": -57.74,
+          "separation": "full",
+          "arms": {
+            "engine_vectorized": {
+              "med_ms": 0.5222,
+              "min_ms": 0.5109,
+              "max_ms": 0.6577,
+              "stddev_ms": 0.0817,
+              "band_pct": 28.11,
+              "samples": [
+                0.6577,
+                0.5109,
+                0.5222
+              ]
+            },
+            "scalar_twin": {
+              "med_ms": 1.2358,
+              "min_ms": 1.2046,
+              "max_ms": 1.5886,
+              "stddev_ms": 0.2133,
+              "band_pct": 31.07,
+              "samples": [
+                1.5886,
+                1.2046,
+                1.2358
+              ]
+            }
+          }
+        },
+        {
+          "shape": "capped_full",
+          "length": 256,
+          "layer": 29,
+          "softcap": 50.0,
+          "window": 0,
+          "bit_parity": "bit_identical",
+          "delta_pct": -49.89,
+          "separation": "full",
+          "arms": {
+            "engine_vectorized": {
+              "med_ms": 0.7892,
+              "min_ms": 0.7664,
+              "max_ms": 0.9705,
+              "stddev_ms": 0.1118,
+              "band_pct": 25.86,
+              "samples": [
+                0.7664,
+                0.7892,
+                0.9705
+              ]
+            },
+            "scalar_twin": {
+              "med_ms": 1.575,
+              "min_ms": 1.5347,
+              "max_ms": 2.3598,
+              "stddev_ms": 0.4652,
+              "band_pct": 52.39,
+              "samples": [
+                1.5347,
+                2.3598,
+                1.575
+              ]
+            }
+          }
+        },
+        {
+          "shape": "windowed_capped_w256",
+          "length": 256,
+          "layer": 29,
+          "softcap": 50.0,
+          "window": 256,
+          "bit_parity": "bit_identical",
+          "delta_pct": -54.57,
+          "separation": "full",
+          "arms": {
+            "engine_vectorized": {
+              "med_ms": 0.768,
+              "min_ms": 0.7558,
+              "max_ms": 0.8038,
+              "stddev_ms": 0.0249,
+              "band_pct": 6.25,
+              "samples": [
+                0.8038,
+                0.768,
+                0.7558
+              ]
+            },
+            "scalar_twin": {
+              "med_ms": 1.6905,
+              "min_ms": 1.5442,
+              "max_ms": 1.7686,
+              "stddev_ms": 0.1139,
+              "band_pct": 13.27,
+              "samples": [
+                1.6905,
+                1.5442,
+                1.7686
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "log_file": "gemma3-q3ks-t1.txt",
+      "fixture": "C:\\\\source\\\\gitlab.scorchedhands.com\\\\personal\\\\LAIR\\\\models\\\\gemma-3-1b-it-Q3_K_S.gguf",
+      "size_bytes": 688856096,
+      "arch": "gemma3",
+      "layers": 26,
+      "hidden": 1152,
+      "heads": 4,
+      "kv_heads": 1,
+      "head_dim": 256,
+      "profile_softcap": 0.0,
+      "threads": 1,
+      "avx2": true,
+      "chunk": 8,
+      "block_tokens": 16,
+      "lengths": [
+        64,
+        256
+      ],
+      "reps": 3,
+      "encode_wall": [
+        {
+          "group": "encode_wall",
+          "length": 64,
+          "med_ms": 6918.807,
+          "min_ms": 6676.949,
+          "max_ms": 8502.553,
+          "stddev_ms": 991.596,
+          "band_pct": 26.39,
+          "samples": [
+            6918.807,
+            6676.949,
+            8502.553
+          ]
+        },
+        {
+          "group": "encode_wall",
+          "length": 256,
+          "med_ms": 43393.168,
+          "min_ms": 39669.622,
+          "max_ms": 43735.71,
+          "stddev_ms": 2255.186,
+          "band_pct": 9.37,
+          "samples": [
+            39669.622,
+            43735.71,
+            43393.168
+          ]
+        }
+      ],
+      "attention_groups": [
+        {
+          "shape": "full_uncapped",
+          "length": 64,
+          "layer": 25,
+          "softcap": 0.0,
+          "window": 0,
+          "bit_parity": "bit_identical",
+          "delta_pct": -67.3,
+          "separation": "full",
+          "arms": {
+            "engine_vectorized": {
+              "med_ms": 0.1953,
+              "min_ms": 0.1941,
+              "max_ms": 0.1961,
+              "stddev_ms": 0.001,
+              "band_pct": 1.02,
+              "samples": [
+                0.1953,
+                0.1941,
+                0.1961
+              ]
+            },
+            "scalar_twin": {
+              "med_ms": 0.5972,
+              "min_ms": 0.57,
+              "max_ms": 0.6768,
+              "stddev_ms": 0.0555,
+              "band_pct": 17.88,
+              "samples": [
+                0.6768,
+                0.57,
+                0.5972
+              ]
+            }
+          }
+        },
+        {
+          "shape": "capped_full",
+          "length": 64,
+          "layer": 25,
+          "softcap": 50.0,
+          "window": 0,
+          "bit_parity": "bit_identical",
+          "delta_pct": -55.49,
+          "separation": "full",
+          "arms": {
+            "engine_vectorized": {
+              "med_ms": 0.219,
+              "min_ms": 0.2156,
+              "max_ms": 0.2266,
+              "stddev_ms": 0.0056,
+              "band_pct": 5.02,
+              "samples": [
+                0.219,
+                0.2156,
+                0.2266
+              ]
+            },
+            "scalar_twin": {
+              "med_ms": 0.492,
+              "min_ms": 0.466,
+              "max_ms": 6.033,
+              "stddev_ms": 3.2066,
+              "band_pct": 1131.5,
+              "samples": [
+                6.033,
+                0.466,
+                0.492
+              ]
+            }
+          }
+        },
+        {
+          "shape": "windowed_capped_w64",
+          "length": 64,
+          "layer": 25,
+          "softcap": 50.0,
+          "window": 64,
+          "bit_parity": "bit_identical",
+          "delta_pct": -50.94,
+          "separation": "full",
+          "arms": {
+            "engine_vectorized": {
+              "med_ms": 0.2165,
+              "min_ms": 0.2143,
+              "max_ms": 0.2702,
+              "stddev_ms": 0.0317,
+              "band_pct": 25.82,
+              "samples": [
+                0.2702,
+                0.2143,
+                0.2165
+              ]
+            },
+            "scalar_twin": {
+              "med_ms": 0.4413,
+              "min_ms": 0.4108,
+              "max_ms": 0.4425,
+              "stddev_ms": 0.018,
+              "band_pct": 7.18,
+              "samples": [
+                0.4425,
+                0.4413,
+                0.4108
+              ]
+            }
+          }
+        },
+        {
+          "shape": "full_uncapped",
+          "length": 256,
+          "layer": 25,
+          "softcap": 0.0,
+          "window": 0,
+          "bit_parity": "bit_identical",
+          "delta_pct": -46.8,
+          "separation": "full",
+          "arms": {
+            "engine_vectorized": {
+              "med_ms": 0.9888,
+              "min_ms": 0.85,
+              "max_ms": 1.1649,
+              "stddev_ms": 0.1578,
+              "band_pct": 31.85,
+              "samples": [
+                1.1649,
+                0.9888,
+                0.85
+              ]
+            },
+            "scalar_twin": {
+              "med_ms": 1.8588,
+              "min_ms": 1.8117,
+              "max_ms": 2.8473,
+              "stddev_ms": 0.5848,
+              "band_pct": 55.71,
+              "samples": [
+                2.8473,
+                1.8117,
+                1.8588
+              ]
+            }
+          }
+        },
+        {
+          "shape": "capped_full",
+          "length": 256,
+          "layer": 25,
+          "softcap": 50.0,
+          "window": 0,
+          "bit_parity": "bit_identical",
+          "delta_pct": -49.63,
+          "separation": "full",
+          "arms": {
+            "engine_vectorized": {
+              "med_ms": 0.9381,
+              "min_ms": 0.9213,
+              "max_ms": 1.0058,
+              "stddev_ms": 0.0447,
+              "band_pct": 9.01,
+              "samples": [
+                1.0058,
+                0.9213,
+                0.9381
+              ]
+            },
+            "scalar_twin": {
+              "med_ms": 1.8624,
+              "min_ms": 1.7996,
+              "max_ms": 1.9154,
+              "stddev_ms": 0.058,
+              "band_pct": 6.22,
+              "samples": [
+                1.9154,
+                1.7996,
+                1.8624
+              ]
+            }
+          }
+        },
+        {
+          "shape": "windowed_capped_w256",
+          "length": 256,
+          "layer": 25,
+          "softcap": 50.0,
+          "window": 256,
+          "bit_parity": "bit_identical",
+          "delta_pct": -49.77,
+          "separation": "full",
+          "arms": {
+            "engine_vectorized": {
+              "med_ms": 0.8578,
+              "min_ms": 0.8301,
+              "max_ms": 0.8705,
+              "stddev_ms": 0.0207,
+              "band_pct": 4.71,
+              "samples": [
+                0.8705,
+                0.8578,
+                0.8301
+              ]
+            },
+            "scalar_twin": {
+              "med_ms": 1.7076,
+              "min_ms": 1.6327,
+              "max_ms": 1.7506,
+              "stddev_ms": 0.0597,
+              "band_pct": 6.9,
+              "samples": [
+                1.7506,
+                1.7076,
+                1.6327
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "log_file": "llama32-q8-t4.txt",
+      "fixture": "C:\\\\source\\\\gitlab.scorchedhands.com\\\\personal\\\\LAIR\\\\models\\\\Llama-3.2-1B-Instruct-Q8_0.gguf",
+      "size_bytes": 1321083008,
+      "arch": "llama",
+      "layers": 16,
+      "hidden": 2048,
+      "heads": 32,
+      "kv_heads": 8,
+      "head_dim": 64,
+      "profile_softcap": 0.0,
+      "threads": 4,
+      "avx2": true,
+      "chunk": 8,
+      "block_tokens": 16,
+      "lengths": [
+        64,
+        192
+      ],
+      "reps": 3,
+      "encode_wall": [
+        {
+          "group": "encode_wall",
+          "length": 64,
+          "med_ms": 3800.087,
+          "min_ms": 3439.209,
+          "max_ms": 3867.271,
+          "stddev_ms": 230.212,
+          "band_pct": 11.26,
+          "samples": [
+            3800.087,
+            3439.209,
+            3867.271
+          ]
+        },
+        {
+          "group": "encode_wall",
+          "length": 192,
+          "med_ms": 8186.517,
+          "min_ms": 7955.072,
+          "max_ms": 8304.163,
+          "stddev_ms": 177.61,
+          "band_pct": 4.26,
+          "samples": [
+            8186.517,
+            7955.072,
+            8304.163
+          ]
+        }
+      ],
+      "attention_groups": [
+        {
+          "shape": "full_uncapped",
+          "length": 64,
+          "layer": 15,
+          "softcap": 0.0,
+          "window": 0,
+          "bit_parity": "bit_identical",
+          "delta_pct": -56.51,
+          "separation": "full",
+          "arms": {
+            "engine_vectorized": {
+              "med_ms": 0.7636,
+              "min_ms": 0.7505,
+              "max_ms": 0.7992,
+              "stddev_ms": 0.0252,
+              "band_pct": 6.38,
+              "samples": [
+                0.7505,
+                0.7636,
+                0.7992
+              ]
+            },
+            "scalar_twin": {
+              "med_ms": 1.7557,
+              "min_ms": 1.7114,
+              "max_ms": 1.7922,
+              "stddev_ms": 0.0405,
+              "band_pct": 4.6,
+              "samples": [
+                1.7557,
+                1.7114,
+                1.7922
+              ]
+            }
+          }
+        },
+        {
+          "shape": "capped_full",
+          "length": 64,
+          "layer": 15,
+          "softcap": 50.0,
+          "window": 0,
+          "bit_parity": "bit_identical",
+          "delta_pct": -46.25,
+          "separation": "overlap",
+          "arms": {
+            "engine_vectorized": {
+              "med_ms": 1.1789,
+              "min_ms": 1.0291,
+              "max_ms": 2.531,
+              "stddev_ms": 0.8273,
+              "band_pct": 127.4,
+              "samples": [
+                1.0291,
+                2.531,
+                1.1789
+              ]
+            },
+            "scalar_twin": {
+              "med_ms": 2.1935,
+              "min_ms": 1.9838,
+              "max_ms": 3.4215,
+              "stddev_ms": 0.7766,
+              "band_pct": 65.54,
+              "samples": [
+                1.9838,
+                3.4215,
+                2.1935
+              ]
+            }
+          }
+        },
+        {
+          "shape": "windowed_capped_w64",
+          "length": 64,
+          "layer": 15,
+          "softcap": 50.0,
+          "window": 64,
+          "bit_parity": "bit_identical",
+          "delta_pct": -39.58,
+          "separation": "full",
+          "arms": {
+            "engine_vectorized": {
+              "med_ms": 1.1378,
+              "min_ms": 1.0287,
+              "max_ms": 1.439,
+              "stddev_ms": 0.2125,
+              "band_pct": 36.06,
+              "samples": [
+                1.0287,
+                1.1378,
+                1.439
+              ]
+            },
+            "scalar_twin": {
+              "med_ms": 1.8832,
+              "min_ms": 1.8692,
+              "max_ms": 2.1937,
+              "stddev_ms": 0.1834,
+              "band_pct": 17.23,
+              "samples": [
+                1.8832,
+                1.8692,
+                2.1937
+              ]
+            }
+          }
+        },
+        {
+          "shape": "full_uncapped",
+          "length": 192,
+          "layer": 15,
+          "softcap": 0.0,
+          "window": 0,
+          "bit_parity": "bit_identical",
+          "delta_pct": -52.58,
+          "separation": "full",
+          "arms": {
+            "engine_vectorized": {
+              "med_ms": 2.2102,
+              "min_ms": 2.1932,
+              "max_ms": 2.2279,
+              "stddev_ms": 0.0174,
+              "band_pct": 1.57,
+              "samples": [
+                2.2102,
+                2.2279,
+                2.1932
+              ]
+            },
+            "scalar_twin": {
+              "med_ms": 4.661,
+              "min_ms": 4.6522,
+              "max_ms": 4.7935,
+              "stddev_ms": 0.0792,
+              "band_pct": 3.03,
+              "samples": [
+                4.7935,
+                4.661,
+                4.6522
+              ]
+            }
+          }
+        },
+        {
+          "shape": "capped_full",
+          "length": 192,
+          "layer": 15,
+          "softcap": 50.0,
+          "window": 0,
+          "bit_parity": "bit_identical",
+          "delta_pct": -44.12,
+          "separation": "full",
+          "arms": {
+            "engine_vectorized": {
+              "med_ms": 3.0169,
+              "min_ms": 2.9846,
+              "max_ms": 3.1405,
+              "stddev_ms": 0.0823,
+              "band_pct": 5.17,
+              "samples": [
+                3.0169,
+                3.1405,
+                2.9846
+              ]
+            },
+            "scalar_twin": {
+              "med_ms": 5.3993,
+              "min_ms": 5.36,
+              "max_ms": 5.6609,
+              "stddev_ms": 0.1636,
+              "band_pct": 5.57,
+              "samples": [
+                5.36,
+                5.6609,
+                5.3993
+              ]
+            }
+          }
+        },
+        {
+          "shape": "windowed_capped_w192",
+          "length": 192,
+          "layer": 15,
+          "softcap": 50.0,
+          "window": 192,
+          "bit_parity": "bit_identical",
+          "delta_pct": -41.22,
+          "separation": "full",
+          "arms": {
+            "engine_vectorized": {
+              "med_ms": 4.5619,
+              "min_ms": 2.9402,
+              "max_ms": 4.5683,
+              "stddev_ms": 0.9381,
+              "band_pct": 35.69,
+              "samples": [
+                2.9402,
+                4.5683,
+                4.5619
+              ]
+            },
+            "scalar_twin": {
+              "med_ms": 7.7616,
+              "min_ms": 5.6645,
+              "max_ms": 7.8005,
+              "stddev_ms": 1.2221,
+              "band_pct": 27.52,
+              "samples": [
+                5.6645,
+                7.7616,
+                7.8005
+              ]
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

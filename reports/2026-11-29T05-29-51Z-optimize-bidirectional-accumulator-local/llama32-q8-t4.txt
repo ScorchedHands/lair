@@ -1,0 +1,27 @@
+encoder-attention posture tool=Lair.Bench encoder-attention fixture='C:\source\gitlab.scorchedhands.com\personal\LAIR\models\Llama-3.2-1B-Instruct-Q8_0.gguf' size_bytes=1321083008 arch=llama layers=16 hidden=2048 heads=32 kvHeads=8 headDim=64 profile_softcap=0 threads=4 avx2=True chunk=8 blockTokens=16 lengths=[64,192] reps=3
+group=encode_wall length=64 med_ms=3800.087 min_ms=3439.209 max_ms=3867.271 stddev_ms=230.212 band_pct=11.26 samples=[3800.087,3439.209,3867.271]
+group=attention_kernel shape=full_uncapped length=64 layer=15 softcap=0 window=0 bit_parity=bit_identical
+  arm=engine_vectorized med_ms=0.7636 min_ms=0.7505 max_ms=0.7992 stddev_ms=0.0252 band_pct=6.38 samples=[0.7505,0.7636,0.7992]
+  arm=scalar_twin med_ms=1.7557 min_ms=1.7114 max_ms=1.7922 stddev_ms=0.0405 band_pct=4.60 samples=[1.7557,1.7114,1.7922]
+  delta_pct=-56.51 separation=full
+group=attention_kernel shape=capped_full length=64 layer=15 softcap=50 window=0 bit_parity=bit_identical
+  arm=engine_vectorized med_ms=1.1789 min_ms=1.0291 max_ms=2.5310 stddev_ms=0.8273 band_pct=127.40 samples=[1.0291,2.5310,1.1789]
+  arm=scalar_twin med_ms=2.1935 min_ms=1.9838 max_ms=3.4215 stddev_ms=0.7766 band_pct=65.54 samples=[1.9838,3.4215,2.1935]
+  delta_pct=-46.25 separation=overlap
+group=attention_kernel shape=windowed_capped_w64 length=64 layer=15 softcap=50 window=64 bit_parity=bit_identical
+  arm=engine_vectorized med_ms=1.1378 min_ms=1.0287 max_ms=1.4390 stddev_ms=0.2125 band_pct=36.06 samples=[1.0287,1.1378,1.4390]
+  arm=scalar_twin med_ms=1.8832 min_ms=1.8692 max_ms=2.1937 stddev_ms=0.1834 band_pct=17.23 samples=[1.8832,1.8692,2.1937]
+  delta_pct=-39.58 separation=full
+group=encode_wall length=192 med_ms=8186.517 min_ms=7955.072 max_ms=8304.163 stddev_ms=177.610 band_pct=4.26 samples=[8186.517,7955.072,8304.163]
+group=attention_kernel shape=full_uncapped length=192 layer=15 softcap=0 window=0 bit_parity=bit_identical
+  arm=engine_vectorized med_ms=2.2102 min_ms=2.1932 max_ms=2.2279 stddev_ms=0.0174 band_pct=1.57 samples=[2.2102,2.2279,2.1932]
+  arm=scalar_twin med_ms=4.6610 min_ms=4.6522 max_ms=4.7935 stddev_ms=0.0792 band_pct=3.03 samples=[4.7935,4.6610,4.6522]
+  delta_pct=-52.58 separation=full
+group=attention_kernel shape=capped_full length=192 layer=15 softcap=50 window=0 bit_parity=bit_identical
+  arm=engine_vectorized med_ms=3.0169 min_ms=2.9846 max_ms=3.1405 stddev_ms=0.0823 band_pct=5.17 samples=[3.0169,3.1405,2.9846]
+  arm=scalar_twin med_ms=5.3993 min_ms=5.3600 max_ms=5.6609 stddev_ms=0.1636 band_pct=5.57 samples=[5.3600,5.6609,5.3993]
+  delta_pct=-44.12 separation=full
+group=attention_kernel shape=windowed_capped_w192 length=192 layer=15 softcap=50 window=192 bit_parity=bit_identical
+  arm=engine_vectorized med_ms=4.5619 min_ms=2.9402 max_ms=4.5683 stddev_ms=0.9381 band_pct=35.69 samples=[2.9402,4.5683,4.5619]
+  arm=scalar_twin med_ms=7.7616 min_ms=5.6645 max_ms=7.8005 stddev_ms=1.2221 band_pct=27.52 samples=[5.6645,7.7616,7.8005]
+  delta_pct=-41.22 separation=full

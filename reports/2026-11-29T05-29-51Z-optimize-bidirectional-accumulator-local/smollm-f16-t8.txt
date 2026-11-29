@@ -1,0 +1,14 @@
+encoder-attention posture tool=Lair.Bench encoder-attention fixture='C:\source\gitlab.scorchedhands.com\personal\LAIR\models\SmolLM-135M-Instruct-F16.gguf' size_bytes=270885792 arch=llama layers=30 hidden=576 heads=9 kvHeads=3 headDim=64 profile_softcap=0 threads=8 avx2=True chunk=8 blockTokens=16 lengths=[256] reps=3
+group=encode_wall length=256 med_ms=1845.056 min_ms=1834.407 max_ms=1854.014 stddev_ms=9.816 band_pct=1.06 samples=[1854.014,1834.407,1845.056]
+group=attention_kernel shape=full_uncapped length=256 layer=29 softcap=0 window=0 bit_parity=bit_identical
+  arm=engine_vectorized med_ms=0.5222 min_ms=0.5109 max_ms=0.6577 stddev_ms=0.0817 band_pct=28.11 samples=[0.6577,0.5109,0.5222]
+  arm=scalar_twin med_ms=1.2358 min_ms=1.2046 max_ms=1.5886 stddev_ms=0.2133 band_pct=31.07 samples=[1.5886,1.2046,1.2358]
+  delta_pct=-57.74 separation=full
+group=attention_kernel shape=capped_full length=256 layer=29 softcap=50 window=0 bit_parity=bit_identical
+  arm=engine_vectorized med_ms=0.7892 min_ms=0.7664 max_ms=0.9705 stddev_ms=0.1118 band_pct=25.86 samples=[0.7664,0.7892,0.9705]
+  arm=scalar_twin med_ms=1.5750 min_ms=1.5347 max_ms=2.3598 stddev_ms=0.4652 band_pct=52.39 samples=[1.5347,2.3598,1.5750]
+  delta_pct=-49.89 separation=full
+group=attention_kernel shape=windowed_capped_w256 length=256 layer=29 softcap=50 window=256 bit_parity=bit_identical
+  arm=engine_vectorized med_ms=0.7680 min_ms=0.7558 max_ms=0.8038 stddev_ms=0.0249 band_pct=6.25 samples=[0.8038,0.7680,0.7558]
+  arm=scalar_twin med_ms=1.6905 min_ms=1.5442 max_ms=1.7686 stddev_ms=0.1139 band_pct=13.27 samples=[1.6905,1.5442,1.7686]
+  delta_pct=-54.57 separation=full
